@@ -13,9 +13,12 @@ const isolatedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'amc-gora-'));
 process.env.HOME = isolatedHome;
 process.env.USERPROFILE = isolatedHome;
 
+const { EventEmitter } = require('events');
 const { GoraClient, GoraError } = require('../src/gora-client');
+const { GoraDesk, DeskError, STEP_KINDS, FOOTER, buildStepPrompt, buildDraft } = require('../src/gora-desk');
 
 const GOOD_TOKEN = 'gora-pat-good';
+const settle = () => new Promise((r) => setImmediate(r));
 
 // ---------------------------------------------------------------------------------------------
 // A fake Gora: the requests the desk makes, answered from `state`.
@@ -183,10 +186,543 @@ async function testClient(gora) {
   state.delayMs = 0;
 }
 
+// ---------------------------------------------------------------------------------------------
+// 2. Step prompts and drafts
+// ---------------------------------------------------------------------------------------------
+const promptCard = {
+  key: 'VENIO-35203',
+  summary: 'หน้า login ค้าง',
+  typeName: 'Bug',
+  statusName: 'In Progress',
+  priorityName: 'High',
+  description: '## ขั้นตอน\n\n- เปิดหน้า login\n- กด submit สองครั้ง',
+};
+const promptComments = [
+  { authorName: 'สมชาย', createdAt: '2026-11-29T08:00:00Z', text: 'ยังเจออยู่\nบน Chrome' },
+  { authorName: 'สมหญิง', createdAt: '2026-11-28T08:00:00Z', text: 'แนบ log แล้ว' },
+];
+
+function testPromptAndDraft() {
+  for (const kind of Object.keys(STEP_KINDS)) {
+    const prompt = buildStepPrompt({ kind, note: 'ดูไฟล์ auth.js', card: promptCard, comments: promptComments, webBase: 'https://gora.go5.li' });
+    assert.ok(!/[\r\n]/.test(prompt), `${kind}: one line (console input submits on a newline)`);
+    for (const part of [
+      'VENIO-35203',
+      'หน้า login ค้าง',
+      'ประเภท: Bug',
+      'สถานะ: In Progress',
+      'ความสำคัญ: High',
+      'ลิงก์: https://gora.go5.li/work-items/VENIO-35203',
+      '## ขั้นตอน ⏎ - เปิดหน้า login ⏎ - กด submit สองครั้ง',
+      'สมชาย 2026-11-29: ยังเจออยู่ ⏎ บน Chrome',
+      'สมหญิง 2026-11-28: แนบ log แล้ว',
+      'Gora เป็นแบบอ่านอย่างเดียว',
+      'ห้ามคอมเมนต์',
+      'ห้ามเปลี่ยนสถานะ',
+      'ห้ามเริ่ม agent session',
+      '"## สรุปสำหรับการ์ด"',
+      'ดูไฟล์ auth.js',
+      STEP_KINDS[kind].label,
+    ]) {
+      assert.ok(prompt.includes(part), `${kind} prompt carries "${part}"`);
+    }
+  }
+  const investigate = buildStepPrompt({ kind: 'investigate', card: promptCard, comments: [] });
+  assert.ok(investigate.includes('root cause') && investigate.includes('ห้ามแก้โค้ด'));
+  assert.ok(investigate.includes('คอมเมนต์ล่าสุด: (ยังไม่มี)'));
+  assert.ok(!investigate.includes('ข้อความเพิ่มเติมจากผู้ใช้'), 'no note, no note part');
+  assert.ok(buildStepPrompt({ kind: 'fix', card: promptCard }).includes('ห้าม push'));
+  const ask = buildStepPrompt({ kind: 'ask', note: 'เขียนเทสให้ฟังก์ชัน login', card: promptCard });
+  assert.ok(ask.includes('คำสั่งจากผู้ใช้: เขียนเทสให้ฟังก์ชัน login'), 'ask: the note is the instruction');
+  assert.ok(!ask.includes('ข้อความเพิ่มเติมจากผู้ใช้'));
+
+  // Description cut at 6000 characters, each comment at 1500, at most five comments.
+  const long = buildStepPrompt({
+    kind: 'plan',
+    card: { ...promptCard, description: 'ด'.repeat(7000) },
+    comments: Array.from({ length: 7 }, (_, i) => ({ authorName: `คนที่${i + 1}`, text: 'ค'.repeat(2000) })),
+  });
+  assert.ok(long.includes(`${'ด'.repeat(5999)}…`) && !long.includes('ด'.repeat(6000)), 'description cut at 6000');
+  assert.ok(long.includes(`${'ค'.repeat(1499)}…`) && !long.includes('ค'.repeat(1500)), 'comment cut at 1500');
+  assert.ok(long.includes('คนที่5') && !long.includes('คนที่6'), 'five comments');
+  assert.ok(buildStepPrompt({ kind: 'plan', card: { ...promptCard, description: '' } }).includes('รายละเอียด: (ไม่มี)'));
+
+  // The draft: the summary section (heading dropped), else the whole answer; with the footer.
+  assert.strictEqual(
+    buildDraft('ไล่ดูแล้ว\n\n## สรุปสำหรับการ์ด\n\nสาเหตุ: cache ใน `auth.js`\n- ล้าง cache'),
+    `สาเหตุ: cache ใน \`auth.js\`\n- ล้าง cache\n\n${FOOTER}`
+  );
+  assert.strictEqual(
+    buildDraft('จะเขียน ## สรุปสำหรับการ์ด ท้ายคำตอบ\n### สรุปสำหรับการ์ด:\nอันแรก\n\n**## สรุปสำหรับการ์ด**\nอันหลัง'),
+    `อันหลัง\n\n${FOOTER}`,
+    'the last heading wins, in any heading form'
+  );
+  assert.strictEqual(buildDraft('ตอบสั้น ๆ ไม่มีหัวข้อ\r\nบรรทัดสอง'), `ตอบสั้น ๆ ไม่มีหัวข้อ\nบรรทัดสอง\n\n${FOOTER}`);
+  assert.strictEqual(buildDraft('ก่อน\n## สรุปสำหรับการ์ด\n   '), `ก่อน\n## สรุปสำหรับการ์ด\n\n${FOOTER}`, 'an empty section: the whole answer');
+  assert.strictEqual(FOOTER, '— สรุปโดย Claude ผ่าน Agent Mission Control');
+  assert.strictEqual(buildDraft(''), '');
+  assert.strictEqual(buildDraft(null), '');
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. The desk with a fake store, bridge and the fake Gora
+// ---------------------------------------------------------------------------------------------
+class FakeStore extends EventEmitter {
+  constructor(dataDir) {
+    super();
+    this.dataDir = dataDir;
+    this.sessions = new Map();
+  }
+
+  addRoom(id, extra = {}) {
+    const room = { id, room: id, cwd: isolatedHome, lifecycle: 'live', status: 'idle', pid: 4242, ...extra };
+    this.sessions.set(id, room);
+    return room;
+  }
+
+  updateSession(id, patch) {
+    const room = this.sessions.get(id);
+    if (!room) return null;
+    Object.assign(room, patch);
+    this.emit('change', { type: 'session_updated', detail: { sessionId: id } });
+    return room;
+  }
+
+  hook(id, hookEvent, extra = {}) {
+    const room = this.sessions.get(id);
+    if (room && hookEvent === 'Stop') room.status = 'done';
+    if (room && hookEvent === 'SessionEnd') Object.assign(room, { lifecycle: 'history', status: 'closed' });
+    this.emit('change', { type: 'hook_event', detail: { sessionId: id, hookEvent, ...extra } });
+  }
+
+  stop(id, lastAssistantMessage) {
+    this.hook(id, 'Stop', lastAssistantMessage === undefined ? {} : { lastAssistantMessage });
+  }
+
+  archive(id) {
+    Object.assign(this.sessions.get(id), { lifecycle: 'history', status: 'closed' });
+    this.emit('change', { type: 'session_archived', detail: { sessionId: id } });
+  }
+
+  remove(id) {
+    this.sessions.delete(id);
+    this.emit('change', { type: 'session_removed', detail: { sessionId: id } });
+  }
+
+  merge(id, into) {
+    this.sessions.delete(id);
+    this.emit('change', { type: 'session_merged', detail: { sessionId: id, into } });
+  }
+}
+
+function fakeBridge() {
+  return {
+    calls: [],
+    reply: { ok: true, delivered: true, message: 'ส่งแล้ว' },
+    async dispatchCommand(sessionId, text, opts = {}) {
+      this.calls.push({ sessionId, text, opts });
+      if (this.reply instanceof Error) throw this.reply;
+      return this.reply;
+    },
+  };
+}
+
+function setupDesk(gora, { dataDir, store } = {}) {
+  const dir = dataDir || fs.mkdtempSync(path.join(isolatedHome, 'desk-'));
+  const fakeStore = store || new FakeStore(dir);
+  const bridge = fakeBridge();
+  const usageGuard = {
+    holding: false,
+    isHolding() {
+      return this.holding;
+    },
+  };
+  const transcripts = new Map();
+  const opened = [];
+  const make = () =>
+    new GoraDesk(fakeStore, bridge, {
+      dataDir: dir,
+      usageGuard,
+      apiBase: gora.url,
+      webBase: 'https://gora.go5.li',
+      saveDebounceMs: 5,
+      readTranscriptText: (room) => transcripts.get(room && room.id) || null,
+      openRoom: async ({ cwd, room, goal }) => {
+        const id = `room-opened-${opened.length + 1}`;
+        opened.push({ id, cwd, room, goal });
+        fakeStore.addRoom(id, { cwd, pid: null, paneId: '7' });
+        return { sessionId: id, launchResult: { ok: true, message: 'เปิดแท็บแล้ว' } };
+      },
+    });
+  return { dataDir: dir, store: fakeStore, bridge, usageGuard, transcripts, opened, desk: make(), make };
+}
+
+async function expectDeskError(promiseOrFn, status, label) {
+  try {
+    const r = typeof promiseOrFn === 'function' ? promiseOrFn() : promiseOrFn;
+    if (r && typeof r.then === 'function') await r;
+  } catch (err) {
+    assert.ok(err instanceof DeskError, `${label}: a DeskError (${err && err.message})`);
+    assert.strictEqual(err.statusCode, status, `${label}: ${err.message}`);
+    assert.ok(/[฀-๿]/.test(err.message), `${label}: a Thai message (${err.message})`);
+    return err;
+  }
+  assert.fail(`${label}: expected ${status}`);
+}
+
+const pmDoc = (...paras) => JSON.stringify({ type: 'doc', content: paras.map((t) => ({ type: 'paragraph', content: [{ type: 'text', text: t }] })) });
+
+function seedCards(state) {
+  state.items = [cardItem(1), cardItem(3), cardItem(2)];
+  state.details['VENIO-3'] = { ...cardItem(3), description: pmDoc('กด submit สองครั้งแล้วค้าง', 'เกิดบน Chrome'), commentCount: 2 };
+  state.comments['VENIO-3'] = [
+    { id: 'c9', authorName: 'สมชาย', authorIsServiceAccount: false, body: pmDoc('ยังเจออยู่'), createdAt: '2026-11-29T08:00:00Z' },
+    { id: 'c8', authorName: 'บอท', authorIsServiceAccount: true, body: 'ข้อความธรรมดา', createdAt: '2026-11-28T08:00:00Z' },
+  ];
+  state.posted = [];
+  state.fail = null;
+}
+
+async function testConfigAndCards(gora) {
+  const { state } = gora;
+  seedCards(state);
+  const ctx = setupDesk(gora);
+  const { desk } = ctx;
+  const configFile = path.join(ctx.dataDir, 'gora.json');
+
+  assert.deepStrictEqual(desk.status(), { configured: false, me: null, webBase: 'https://gora.go5.li' });
+  await expectDeskError(desk.listCards(), 409, 'cards before a token');
+  await expectDeskError(desk.getCard('VENIO-3'), 409, 'a card before a token');
+
+  // A token Gora does not know answers userId null: refused, nothing saved.
+  await expectDeskError(desk.configure('not-a-real-token'), 400, 'unknown token');
+  assert.ok(!fs.existsSync(configFile), 'a refused token is not saved');
+  await expectDeskError(desk.configure('has space'), 400, 'malformed token');
+  await expectDeskError(desk.configure(42), 400, 'not text');
+  state.fail = { method: 'GET', match: /^\/api\/me$/, status: 503, body: { error: 'maintenance' } };
+  await expectGoraError(desk.configure(GOOD_TOKEN), 503, 'Gora down while checking');
+  state.fail = null;
+
+  assert.deepStrictEqual(await desk.configure(`  ${GOOD_TOKEN}\n`), { configured: true, me: { id: 'u-1', name: 'คนทดสอบ' }, webBase: 'https://gora.go5.li' });
+  const saved = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+  assert.strictEqual(saved.token, GOOD_TOKEN);
+  assert.deepStrictEqual(saved.me, { id: 'u-1', name: 'คนทดสอบ' });
+  if (process.platform !== 'win32') assert.strictEqual(fs.statSync(configFile).mode & 0o777, 0o600, 'gora.json is private');
+
+  // My open cards, newest update first, each with its run summary; cached for a minute.
+  state.requests = [];
+  let list = await desk.listCards();
+  assert.deepStrictEqual(list.cards.map((c) => c.key), ['VENIO-3', 'VENIO-2', 'VENIO-1']);
+  assert.strictEqual(list.cards[0].url, 'https://gora.go5.li/work-items/VENIO-3');
+  assert.strictEqual(list.cards[0].run, null);
+  assert.ok(!('token' in list.cards[0]));
+  await desk.listCards();
+  assert.strictEqual(state.requests.length, 1, 'the second list comes from the cache');
+  state.items.push(cardItem(9));
+  list = await desk.listCards({ refresh: true });
+  assert.strictEqual(state.requests.length, 2, 'refresh fetches again');
+  assert.strictEqual(list.cards[0].key, 'VENIO-9');
+
+  // One card: description and comments as text, newest comment first.
+  const detail = await desk.getCard('venio-3');
+  assert.strictEqual(detail.card.key, 'VENIO-3');
+  assert.strictEqual(detail.card.description, 'กด submit สองครั้งแล้วค้าง\n\nเกิดบน Chrome');
+  assert.strictEqual(detail.card.commentCount, 2);
+  assert.deepStrictEqual(detail.comments.map((c) => [c.id, c.authorName, c.text, c.authorIsServiceAccount]), [
+    ['c9', 'สมชาย', 'ยังเจออยู่', false],
+    ['c8', 'บอท', 'ข้อความธรรมดา', true],
+  ]);
+  assert.strictEqual(detail.run, null);
+  assert.strictEqual(detail.folder, null);
+  await expectGoraError(desk.getCard('VENIO-404'), 404, 'a card Gora does not have');
+  await expectDeskError(desk.getCard('not a key'), 400, 'a malformed key');
+
+  // Signing out keeps nothing that opens Gora.
+  assert.deepStrictEqual(await desk.configure(''), { configured: false, me: null, webBase: 'https://gora.go5.li' });
+  assert.strictEqual(JSON.parse(fs.readFileSync(configFile, 'utf8')).token, '');
+  await expectDeskError(desk.listCards(), 409, 'cards after signing out');
+  desk.stop();
+}
+
+async function configuredDesk(gora, opts) {
+  seedCards(gora.state);
+  const ctx = setupDesk(gora, opts);
+  await ctx.desk.configure(GOOD_TOKEN);
+  return ctx;
+}
+
+async function testStepsAndMirror(gora) {
+  const { state } = gora;
+  const ctx = await configuredDesk(gora);
+  const { desk, store, bridge } = ctx;
+  const roomDir = fs.mkdtempSync(path.join(isolatedHome, 'repo-'));
+  store.addRoom('room-a', { cwd: roomDir });
+  store.addRoom('room-b', { cwd: roomDir });
+  store.addRoom('room-closed', { lifecycle: 'history', status: 'closed' });
+
+  // Refusals before any room holds the card.
+  await expectDeskError(desk.startStep('VENIO-3', { kind: 'investigate' }), 409, 'no room bound');
+  await expectDeskError(desk.bindRoom('VENIO-3', 'room-nope'), 404, 'unknown room');
+  await expectDeskError(desk.bindRoom('VENIO-3', 'room-closed'), 409, 'closed room');
+  await expectDeskError(desk.bindRoom('VENIO-3', ''), 400, 'no room');
+  assert.strictEqual(desk.runs.size, 0, 'a refused bind makes no run');
+
+  // Bind: the run names the room, the room shows the card, the folder is remembered.
+  let run = await desk.bindRoom('VENIO-3', 'room-a');
+  assert.strictEqual(run.sessionId, 'room-a');
+  assert.strictEqual(run.summary, 'การ์ดที่ 3');
+  assert.strictEqual(run.projectKey, 'venio');
+  assert.deepStrictEqual(store.sessions.get('room-a').card, { key: 'VENIO-3', summary: 'การ์ดที่ 3', stepKind: null, stepLabel: null, state: null });
+  assert.strictEqual((await desk.getCard('VENIO-3')).folder, roomDir);
+  assert.strictEqual((await desk.listCards()).cards.find((c) => c.key === 'VENIO-3').run.sessionId, 'room-a');
+
+  // Validation of the step itself.
+  await expectDeskError(desk.startStep('VENIO-3', { kind: 'deploy' }), 400, 'unknown kind');
+  await expectDeskError(desk.startStep('VENIO-3', { kind: 'ask', note: '   ' }), 400, 'ask needs words');
+  await expectDeskError(desk.startStep('VENIO-3', { kind: 'plan', note: 'x'.repeat(2001) }), 400, 'note too long');
+  await expectDeskError(desk.startStep('VENIO-3', { kind: 'plan', note: 7 }), 400, 'note not text');
+
+  // The room must be able to take a prompt now.
+  const roomA = store.sessions.get('room-a');
+  roomA.pid = null;
+  await expectDeskError(desk.startStep('VENIO-3', { kind: 'investigate' }), 409, 'no terminal');
+  roomA.pid = 4242;
+  for (const status of ['working', 'needs_input']) {
+    roomA.status = status;
+    await expectDeskError(desk.startStep('VENIO-3', { kind: 'investigate' }), 409, `room ${status}`);
+  }
+  roomA.status = 'idle';
+  ctx.usageGuard.holding = true;
+  await expectDeskError(desk.startStep('VENIO-3', { kind: 'investigate' }), 423, 'usage hold');
+  ctx.usageGuard.holding = false;
+  state.fail = { method: 'GET', match: /VENIO-3$/, status: 500, body: { message: 'db down' } };
+  await expectGoraError(desk.startStep('VENIO-3', { kind: 'investigate' }), 500, 'Gora fails while reading the card');
+  state.fail = null;
+  assert.strictEqual(bridge.calls.length, 0, 'nothing reached the room yet');
+  assert.strictEqual(desk.runs.get('VENIO-3').steps.length, 0, 'no step for a refusal');
+
+  // A step: one prompt into the room's terminal, recorded as running, shown on the room.
+  ctx.transcripts.set('room-a', 'คำตอบรอบก่อน');
+  run = await desk.startStep('VENIO-3', { kind: 'investigate', note: 'เน้น auth.js' });
+  assert.strictEqual(bridge.calls.length, 1);
+  assert.strictEqual(bridge.calls[0].sessionId, 'room-a');
+  assert.deepStrictEqual(bridge.calls[0].opts, { noQueue: true });
+  assert.ok(bridge.calls[0].text.includes('VENIO-3') && bridge.calls[0].text.includes('กด submit สองครั้งแล้วค้าง ⏎ เกิดบน Chrome'));
+  assert.ok(bridge.calls[0].text.includes('สมชาย 2026-11-29: ยังเจออยู่'), 'fresh comments in the prompt');
+  assert.ok(bridge.calls[0].text.includes('เน้น auth.js'));
+  const step = run.steps[0];
+  assert.deepStrictEqual(Object.keys(step).sort(), ['answer', 'answeredAt', 'comment', 'draft', 'error', 'id', 'kind', 'note', 'sentAt', 'state']);
+  assert.strictEqual(step.state, 'running');
+  assert.strictEqual(step.kind, 'investigate');
+  assert.deepStrictEqual(store.sessions.get('room-a').card, { key: 'VENIO-3', summary: 'การ์ดที่ 3', stepKind: 'investigate', stepLabel: 'หา root cause', state: 'running' });
+
+  // One running step per card, and per room; the card cannot change rooms mid-step.
+  await expectDeskError(desk.startStep('VENIO-3', { kind: 'plan' }), 409, 'a step already running');
+  await expectDeskError(desk.bindRoom('VENIO-3', 'room-b'), 409, 'no room change mid-step');
+  await expectDeskError(desk.bindRoom('VENIO-2', 'room-a'), 409, 'the room is busy with another card');
+  await expectDeskError(desk.openRoom('VENIO-3', roomDir), 409, 'no new room mid-step');
+
+  // The room's next Stop answers it: answer, draft, the mirror. Nothing goes to Gora.
+  store.stop('room-a', 'ไล่ดูแล้ว\n\n## สรุปสำหรับการ์ด\n\nสาเหตุคือ cache ใน `auth.js`');
+  run = (await desk.getCard('VENIO-3')).run;
+  assert.strictEqual(run.steps[0].state, 'answered');
+  assert.ok(run.steps[0].answer.startsWith('ไล่ดูแล้ว'));
+  assert.strictEqual(run.steps[0].draft, `สาเหตุคือ cache ใน \`auth.js\`\n\n${FOOTER}`);
+  assert.ok(run.steps[0].answeredAt);
+  assert.strictEqual(store.sessions.get('room-a').card.state, 'answered');
+  assert.deepStrictEqual(state.posted, [], 'an answered step only makes a draft');
+  assert.ok(!state.requests.some((r) => r.method !== 'GET'), 'the desk made no write to Gora');
+
+  // A Stop with no text: the transcript, unless it still ends with the answer before the step.
+  store.sessions.get('room-a').status = 'idle';
+  ctx.transcripts.set('room-a', 'คำตอบรอบก่อน');
+  await desk.startStep('VENIO-3', { kind: 'plan' });
+  store.stop('room-a');
+  run = desk.runs.get('VENIO-3');
+  assert.strictEqual(run.steps[1].state, 'failed', 'the old answer is not this step');
+  assert.ok(run.steps[1].error.includes('ไม่มีข้อความตอบ'));
+  store.sessions.get('room-a').status = 'idle';
+  await desk.startStep('VENIO-3', { kind: 'ask', note: 'สรุปให้หน่อย' });
+  ctx.transcripts.set('room-a', 'คำตอบจาก transcript');
+  store.stop('room-a');
+  assert.strictEqual(run.steps[2].state, 'answered');
+  assert.strictEqual(run.steps[2].answer, 'คำตอบจาก transcript');
+
+  // A prompt that never reached the room: refused, the step failed with the reason.
+  store.sessions.get('room-a').status = 'idle';
+  bridge.reply = { ok: true, delivered: false, message: 'ยังส่งเข้า Terminal ไม่ได้' };
+  let err = await expectDeskError(desk.startStep('VENIO-3', { kind: 'fix' }), 502, 'undelivered');
+  assert.ok(err.message.includes('ยังส่งเข้า Terminal ไม่ได้'));
+  assert.strictEqual(run.steps[3].state, 'failed');
+  assert.strictEqual(store.sessions.get('room-a').card.state, 'failed');
+  bridge.reply = new Error('bridge exploded');
+  err = await expectDeskError(desk.startStep('VENIO-3', { kind: 'fix' }), 502, 'bridge throws');
+  assert.ok(err.message.includes('bridge exploded'));
+  bridge.reply = { ok: true, delivered: true, message: 'ส่งแล้ว' };
+
+  // SessionEnd, archive and removal fail a running step.
+  await desk.startStep('VENIO-3', { kind: 'fix' });
+  store.hook('room-a', 'SessionEnd');
+  assert.strictEqual(run.steps.at(-1).state, 'failed');
+  assert.ok(run.steps.at(-1).error.includes('ปิด terminal'));
+  await expectDeskError(desk.startStep('VENIO-3', { kind: 'fix' }), 409, 'room closed');
+
+  await desk.bindRoom('VENIO-3', 'room-b');
+  assert.strictEqual(store.sessions.get('room-a').card, null, 'the room it left shows no card');
+  assert.strictEqual(store.sessions.get('room-b').card.key, 'VENIO-3');
+  await desk.startStep('VENIO-3', { kind: 'plan' });
+  store.archive('room-b');
+  assert.strictEqual(run.steps.at(-1).state, 'failed');
+  assert.ok(run.steps.at(-1).error.includes('เก็บเข้าประวัติ'));
+  assert.strictEqual(run.sessionId, 'room-b', 'an archived room still holds the card');
+
+  store.addRoom('room-c', { cwd: roomDir });
+  await desk.bindRoom('VENIO-3', 'room-c');
+  await desk.startStep('VENIO-3', { kind: 'plan' });
+  store.remove('room-c');
+  assert.strictEqual(run.steps.at(-1).state, 'failed');
+  assert.ok(run.steps.at(-1).error.includes('ถูกลบ'));
+  assert.strictEqual(run.sessionId, null, 'a removed room holds nothing');
+
+  // A merge: the card follows its room, running step and mirror included.
+  store.addRoom('room-d', { cwd: roomDir });
+  store.addRoom('room-e', { cwd: roomDir });
+  await desk.bindRoom('VENIO-3', 'room-d');
+  await desk.startStep('VENIO-3', { kind: 'investigate' });
+  store.merge('room-d', 'room-e');
+  assert.strictEqual(run.sessionId, 'room-e');
+  assert.deepStrictEqual(store.sessions.get('room-e').card, { key: 'VENIO-3', summary: 'การ์ดที่ 3', stepKind: 'investigate', stepLabel: 'หา root cause', state: 'running' });
+  store.stop('room-e', 'ตอบหลังรวมห้อง');
+  assert.strictEqual(run.steps.at(-1).state, 'answered');
+
+  // A room holds one card: handing it another lets the first go.
+  store.sessions.get('room-e').status = 'idle';
+  await desk.bindRoom('VENIO-2', 'room-e');
+  assert.strictEqual(desk.runs.get('VENIO-3').sessionId, null);
+  assert.strictEqual(store.sessions.get('room-e').card.key, 'VENIO-2');
+
+  // A new terminal room in the remembered folder.
+  const opened = await desk.openRoom('VENIO-1');
+  assert.deepStrictEqual(ctx.opened, [{ id: 'room-opened-1', cwd: roomDir, room: 'VENIO-1 การ์ดที่ 1', goal: 'การ์ด Gora VENIO-1' }]);
+  assert.strictEqual(opened.sessionId, 'room-opened-1');
+  assert.strictEqual(opened.run.sessionId, 'room-opened-1');
+  assert.strictEqual(store.sessions.get('room-opened-1').card.key, 'VENIO-1');
+  await expectDeskError(desk.openRoom('VENIO-1', path.join(roomDir, 'nope')), 400, 'a folder that is not there');
+  state.items.push({ ...cardItem(50), projectKey: 'other' });
+  await expectDeskError(desk.openRoom('VENIO-50'), 400, 'no folder known for the project');
+  assert.strictEqual(ctx.opened.length, 1, 'no room made for a refusal');
+
+  // Two presses at once send one step (the room has a WezTerm pane, no pid).
+  const sentBefore = bridge.calls.length;
+  const presses = await Promise.allSettled([desk.startStep('VENIO-1', { kind: 'plan' }), desk.startStep('VENIO-1', { kind: 'plan' })]);
+  assert.deepStrictEqual(presses.map((r) => r.status).sort(), ['fulfilled', 'rejected']);
+  assert.strictEqual(presses.find((r) => r.status === 'rejected').reason.statusCode, 409);
+  assert.strictEqual(desk.runs.get('VENIO-1').steps.length, 1);
+  assert.strictEqual(bridge.calls.length, sentBefore + 1);
+  desk.stop();
+}
+
+async function testComments(gora) {
+  const { state } = gora;
+  const ctx = await configuredDesk(gora);
+  const { desk, store } = ctx;
+  store.addRoom('room-a');
+  await desk.bindRoom('VENIO-3', 'room-a');
+  const running = (await desk.startStep('VENIO-3', { kind: 'investigate' })).steps[0];
+
+  await expectDeskError(desk.postComment('VENIO-3', { stepId: running.id, body: 'x' }), 409, 'a running step has no answer to post');
+  await expectDeskError(desk.postComment('VENIO-3', { stepId: 'step-nope', body: 'x' }), 404, 'unknown step');
+  await expectDeskError(desk.postComment('VENIO-1', { stepId: running.id, body: 'x' }), 404, 'a step of another card');
+  await expectDeskError(desk.postComment('VENIO-3', { stepId: running.id, body: '  ' }), 400, 'empty body');
+  await expectDeskError(desk.postComment('VENIO-3', { body: 'x' }), 400, 'no step');
+  await expectDeskError(desk.postComment('VENIO-3', { stepId: running.id, body: 'x'.repeat(20001) }), 400, 'too long');
+
+  store.stop('room-a', '## สรุปสำหรับการ์ด\nสาเหตุคือ cache');
+  // What is posted is what the person confirmed (edited here), as a ProseMirror doc string.
+  const confirmed = '## สาเหตุ\n\n**cache** ใน `auth.js`\n\n- ล้าง cache\n\n— สรุปโดย Claude ผ่าน Agent Mission Control';
+  const result = await desk.postComment('VENIO-3', { stepId: running.id, body: `${confirmed}\n` });
+  assert.strictEqual(state.posted.length, 1);
+  assert.strictEqual(state.posted[0].key, 'VENIO-3');
+  assert.strictEqual(typeof state.posted[0].body, 'string');
+  const doc = JSON.parse(state.posted[0].body);
+  assert.strictEqual(doc.type, 'doc');
+  assert.deepStrictEqual(doc.content[0], { type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: 'สาเหตุ' }] });
+  assert.deepStrictEqual(doc.content[1].content[0], { type: 'text', text: 'cache', marks: [{ type: 'strong' }] });
+  assert.strictEqual(doc.content[2].type, 'bullet_list');
+  assert.deepStrictEqual(result.comment, { body: confirmed, postedAt: result.comment.postedAt, commentId: 'c-1' });
+  assert.ok(result.comment.postedAt);
+  assert.deepStrictEqual(desk.runs.get('VENIO-3').steps[0].comment, result.comment);
+
+  // Again only on purpose.
+  await expectDeskError(desk.postComment('VENIO-3', { stepId: running.id, body: confirmed }), 409, 'posted already');
+  assert.strictEqual(state.posted.length, 1);
+  const again = await desk.postComment('VENIO-3', { stepId: running.id, body: 'แก้ไขเพิ่มเติม', again: true });
+  assert.strictEqual(state.posted.length, 2);
+  assert.strictEqual(again.comment.commentId, 'c-2');
+
+  // Gora refusing the post: its status, and the step keeps its last posted comment.
+  state.fail = { method: 'POST', match: /comments$/, status: 403, body: { error: 'ไม่มีสิทธิ์ comment' } };
+  const err = await expectGoraError(desk.postComment('VENIO-3', { stepId: running.id, body: 'อีก', again: true }), 403, 'Gora refuses');
+  assert.strictEqual(err.message, 'ไม่มีสิทธิ์ comment');
+  assert.strictEqual(desk.runs.get('VENIO-3').steps[0].comment.commentId, 'c-2');
+  state.fail = null;
+
+  // Two presses at once post once.
+  store.sessions.get('room-a').status = 'idle';
+  const second = (await desk.startStep('VENIO-3', { kind: 'plan' })).steps.at(-1);
+  store.stop('room-a', 'แผน');
+  const before = state.posted.length;
+  const both = await Promise.allSettled([
+    desk.postComment('VENIO-3', { stepId: second.id, body: 'แผน' }),
+    desk.postComment('VENIO-3', { stepId: second.id, body: 'แผน' }),
+  ]);
+  assert.deepStrictEqual(both.map((r) => r.status).sort(), ['fulfilled', 'rejected']);
+  assert.strictEqual(state.posted.length, before + 1);
+
+  await desk.configure('');
+  await expectDeskError(desk.postComment('VENIO-3', { stepId: second.id, body: 'x', again: true }), 409, 'not configured');
+  desk.stop();
+}
+
+async function testPersistence(gora) {
+  const ctx = await configuredDesk(gora);
+  const { desk, store } = ctx;
+  store.addRoom('room-a');
+  store.addRoom('room-b');
+  await desk.bindRoom('VENIO-3', 'room-a');
+  await desk.startStep('VENIO-3', { kind: 'investigate' });
+  await desk.bindRoom('VENIO-2', 'room-b');
+  await desk.startStep('VENIO-2', { kind: 'plan' });
+  desk.stop(); // writes gora-desk.json
+
+  // After a restart: room-b is gone, and a room shows a card no run gives it.
+  store.sessions.delete('room-b');
+  store.addRoom('room-stale', { card: { key: 'VENIO-99', summary: 'เก่า', stepKind: null, stepLabel: null, state: null } });
+  store.sessions.get('room-a').card = null;
+  const again = ctx.make();
+  assert.strictEqual(again.status().configured, true, 'the token survives a restart');
+  assert.strictEqual(again.runs.get('VENIO-2').steps[0].state, 'failed', 'its room is gone');
+  assert.strictEqual(again.runs.get('VENIO-3').steps[0].state, 'running', 'its room is still here');
+  assert.strictEqual(store.sessions.get('room-a').card.state, 'running', 'the mirror is re-applied');
+  assert.strictEqual(store.sessions.get('room-stale').card, null, 'a stale mirror is cleared');
+  store.stop('room-a', '## สรุปสำหรับการ์ด\nตอบหลังเริ่มใหม่');
+  assert.strictEqual(again.runs.get('VENIO-3').steps[0].draft, `ตอบหลังเริ่มใหม่\n\n${FOOTER}`);
+  again.stop();
+  const file = JSON.parse(fs.readFileSync(path.join(ctx.dataDir, 'gora-desk.json'), 'utf8'));
+  assert.strictEqual(file.version, 1);
+  assert.deepStrictEqual(file.runs.map((r) => r.key).sort(), ['VENIO-2', 'VENIO-3']);
+  assert.ok(!JSON.stringify(file).includes(GOOD_TOKEN), 'the runs file holds no token');
+}
+
 async function run() {
   const gora = await startFakeGora();
   try {
     await testClient(gora);
+    testPromptAndDraft();
+    await testConfigAndCards(gora);
+    await testStepsAndMirror(gora);
+    await testComments(gora);
+    await testPersistence(gora);
   } finally {
     gora.server.close();
   }

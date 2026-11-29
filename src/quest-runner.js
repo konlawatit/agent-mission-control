@@ -883,4 +883,13 @@ class QuestRunner {
   }
 }
 
-module.exports = { QuestRunner, QuestError, QUEST_FILE, USAGE_REASON, defaultQuestName };
+module.exports = {
+  QuestRunner,
+  QuestError,
+  QUEST_FILE,
+  USAGE_REASON,
+  defaultQuestName,
+  hasTerminal,
+  answerKey,
+  lastAssistantTextFromTranscript,
+};

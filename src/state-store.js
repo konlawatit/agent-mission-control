@@ -64,6 +64,9 @@ const PROMPT_TLDR_RE = /^⚠️/;
 // "esc to interrupt") with no hook activity before it is taken as not working. A real turn shows
 // the spinner the whole time, so this only catches turns that will never report a Stop.
 const STALE_WORKING_MS = 10000;
+// Consecutive scans (1.8 s apart) with the working spinner up before an idle or done room is
+// taken as working (see _promoteIfBusy).
+const BUSY_SCANS_TO_WORK = 2;
 // How long a background `claude -p` run is trusted to be working without its Stop.
 const BACKGROUND_RUN_MAX_MS = 60 * 60 * 1000;
 
@@ -135,6 +138,7 @@ class StateStore extends EventEmitter {
     this._dirty = false;
     this._now = typeof options.now === 'function' ? options.now : Date.now; // overridable for tests
     this._idleScreenSince = new Map(); // room id -> when its terminal started to look idle
+    this._busyScans = new Map(); // room id -> consecutive scans that showed the working spinner
     this.staleWorkingMs = options.staleWorkingMs ?? STALE_WORKING_MS;
     this._ensureDataDir();
     this._loadFromDisk();
@@ -864,6 +868,7 @@ class StateStore extends EventEmitter {
         }
       }
       session.terminalBusy = Boolean(parsed.busy);
+      this._promoteIfBusy(session, parsed);
       this._settleIfIdle(session, parsed, nowMs);
 
       const nextStateSig = JSON.stringify({
@@ -922,6 +927,9 @@ class StateStore extends EventEmitter {
         changed = true;
       }
     }
+    for (const id of this._busyScans.keys()) {
+      if (!this.sessions.has(id)) this._busyScans.delete(id);
+    }
     for (const id of this._idleScreenSince.keys()) {
       if (!this.sessions.has(id)) this._idleScreenSince.delete(id);
     }
@@ -962,6 +970,42 @@ class StateStore extends EventEmitter {
     if (!PROMPT_TLDR_RE.test(String(session.tldr || ''))) return;
     session.tldr = session.tldrBeforePrompt || IDLE_TLDR;
     session.tldrBeforePrompt = null;
+  }
+
+  /**
+   * The mirror of _settleIfIdle: a room marked idle or done whose terminal keeps showing the
+   * working spinner is working. Hooks are what normally say so, but a turn typed before the hooks
+   * were installed, or a UserPromptSubmit that never arrived, would leave the room reading
+   * "done" for the whole turn and only flip when something else reported in. Two reads in a row
+   * (about 3.5 s), so the spinner of a turn that just ended, still on screen for one more scan,
+   * does not undo its Stop.
+   */
+  _promoteIfBusy(session, parsed) {
+    const waiting = parsed.interactivePrompt || session.pendingAsk || session.hookPromptAt;
+    if (!parsed.busy || waiting || session.lifecycle !== 'live') {
+      this._busyScans.delete(session.id);
+      return false;
+    }
+    const seen = (this._busyScans.get(session.id) || 0) + 1;
+    this._busyScans.set(session.id, seen);
+    if (seen < BUSY_SCANS_TO_WORK || (session.status !== 'idle' && session.status !== 'done')) return false;
+
+    const at = new Date(this._now()).toISOString();
+    session.status = 'working';
+    session.statusLabel = 'กำลังทำงาน';
+    session.currentTool = 'Thinking...';
+    session.pendingAction = null;
+    session.workingSignalAt = at;
+    session.recentEvents.unshift({
+      id: `${Date.now()}-busy`,
+      timestamp: at,
+      event: 'Busy',
+      title: 'Terminal กำลังทำงาน (เห็น spinner บนหน้าจอ) — ปรับเป็นกำลังทำงาน',
+      badge: 'Busy',
+      level: 'info',
+    });
+    if (session.recentEvents.length > 30) session.recentEvents.length = 30;
+    return true;
   }
 
   /**

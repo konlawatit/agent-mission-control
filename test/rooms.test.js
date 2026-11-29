@@ -295,6 +295,58 @@ async function roomStateChecks() {
     store.flush();
   }
 
+  // 7b'. A turn the dashboard heard nothing about (typed in the terminal with no hook, a lost
+  //      UserPromptSubmit) still shows: a spinner that stays on screen makes the room working.
+  {
+    const { store, clock } = clockedStore();
+    const cwd = freshFolder('busy-promote');
+    store.ingestConsoleScan([{ pid: 912, cwd, screen: idleScreen(BANNER('Opus 5.5 · API Usage Billing', cwd)) }]);
+    const room = Array.from(store.sessions.values()).find((s) => s.pid === 912);
+    store.processHookEvent({ session_id: room.id, cwd, hook_event_name: 'Stop', summary: 'เสร็จแล้ว' });
+    assert.strictEqual(room.status, 'done');
+    const scan = (screen) => store.ingestConsoleScan([{ pid: 912, cwd, screen }]);
+
+    clock.t += 1800;
+    scan(busyScreen());
+    assert.strictEqual(room.status, 'done', 'one busy read right after a Stop may be the screen catching up');
+    clock.t += 1800;
+    scan(busyScreen());
+    assert.strictEqual(room.status, 'working', 'a spinner that stays up is a running turn, whatever the hooks said');
+    assert.strictEqual(room.currentTool, 'Thinking...');
+    for (let i = 0; i < 10; i++) {
+      clock.t += 1800;
+      scan(busyScreen());
+    }
+    assert.strictEqual(room.status, 'working', 'it stays working while the spinner is up');
+
+    // The spinner comes and goes between two reads: no flip.
+    const { store: s2, clock: c2 } = clockedStore();
+    const cwd2 = freshFolder('busy-blink');
+    s2.ingestConsoleScan([{ pid: 913, cwd: cwd2, screen: idleScreen(BANNER('Opus 5.5 · API Usage Billing', cwd2)) }]);
+    const room2 = Array.from(s2.sessions.values()).find((s) => s.pid === 913);
+    s2.processHookEvent({ session_id: room2.id, cwd: cwd2, hook_event_name: 'Stop', summary: 'เสร็จแล้ว' });
+    const scan2 = (screen) => s2.ingestConsoleScan([{ pid: 913, cwd: cwd2, screen }]);
+    for (let i = 0; i < 4; i++) {
+      c2.t += 1800;
+      scan2(i % 2 ? idleScreen() : busyScreen());
+    }
+    assert.strictEqual(room2.status, 'done', 'a single busy read between idle ones is not a turn');
+
+    // A room waiting on the person stays waiting.
+    const { store: s3, clock: c3 } = clockedStore();
+    const cwd3 = freshFolder('busy-attn');
+    s3.ingestConsoleScan([{ pid: 914, cwd: cwd3, screen: idleScreen(BANNER('Opus 5.5 · API Usage Billing', cwd3)) }]);
+    const room3 = Array.from(s3.sessions.values()).find((s) => s.pid === 914);
+    s3.ingestConsoleScan([{ pid: 914, cwd: cwd3, screen: modelPicker }]);
+    assert.strictEqual(room3.status, 'needs_input');
+    for (let i = 0; i < 3; i++) {
+      c3.t += 1800;
+      s3.ingestConsoleScan([{ pid: 914, cwd: cwd3, screen: modelPicker.replace(RULE, busyScreen()) }]);
+    }
+    assert.strictEqual(room3.status, 'needs_input', 'a prompt on screen outranks the spinner');
+    store.flush();
+  }
+
   // 7c. In the transcript, a local command is not a turn: the last turn stays done.
   {
     const file = path.join(freshFolder('tx'), 'local.jsonl');

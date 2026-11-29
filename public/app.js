@@ -993,6 +993,7 @@ function renderFocus() {
         <div class="output">
           <div class="output-head" id="f-out-head"></div>
           <div class="output-body" id="f-out" tabindex="0" aria-label="Live output"></div>
+          <div id="f-think"></div>
         </div>
       </div>
       <div class="composer" id="f-composer"></div>`;
@@ -1010,8 +1011,22 @@ function renderFocus() {
       : ''
   );
   setHTML($('#f-out-head'), outputHeadHtml(s));
+  setHTML($('#f-think'), thinkingHtml(s));
   syncOutput(s);
   updateComposerState(s);
+}
+
+/**
+ * The line under the chat while a turn runs: a message sent from here shows nothing in the
+ * output until Claude writes to its transcript, so without this the room looks frozen.
+ * Claude is "thinking" until its first tool starts; after that the line names the tool.
+ */
+function thinkingHtml(s) {
+  if (s.lifecycle === 'history' || s.status !== 'working') return '';
+  const tool = String(s.currentTool || '');
+  const thinking = !tool || tool === 'Thinking...' || tool === 'Idle' || tool === 'Ready';
+  const label = thinking ? 'Claude กำลังคิด…' : 'Claude กำลังทำงาน';
+  return `<div class="output-think" role="status" aria-live="polite">${icon('spinner', 14)}<span class="think-label">${label}</span>${thinking ? '' : `<span class="think-tool" title="${escapeHtml(tool)}">${escapeHtml(tool)}</span>`}</div>`;
 }
 
 /**

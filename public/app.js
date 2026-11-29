@@ -2576,7 +2576,18 @@ async function sendCommand(sessionId, command, isApproval = false, { clearFirst 
     return false;
   }
   toast(cleanMsg(r.data.message) || 'ส่งแล้ว', r.data.delivered === false ? 'warn' : 'ok');
+  if (!isApproval) followOutput(sessionId);
   return true;
+}
+
+/**
+ * A message just sent lands at the end of the chat. A reader who had scrolled up to re-read
+ * would not see it arrive (and the room already says "thinking"), so the chat follows again.
+ */
+function followOutput(sessionId) {
+  scrollState.set(sessionId, { top: 0, stick: true });
+  const out = $('#f-out');
+  if (out && mountedFocusId === sessionId) out.scrollTop = out.scrollHeight;
 }
 
 function openVscodeUri(uri) {

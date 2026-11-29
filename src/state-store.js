@@ -67,6 +67,10 @@ const STALE_WORKING_MS = 10000;
 // Consecutive scans (1.8 s apart) with the working spinner up before an idle or done room is
 // taken as working (see _promoteIfBusy).
 const BUSY_SCANS_TO_WORK = 2;
+// After a message is sent from the dashboard, how long and how often the room's transcript is
+// read again to catch Claude writing it down (see _watchForPrompt).
+const PROMPT_WATCH_MS = 5000;
+const PROMPT_WATCH_INTERVAL_MS = 250;
 // How long a background `claude -p` run is trusted to be working without its Stop.
 const BACKGROUND_RUN_MAX_MS = 60 * 60 * 1000;
 
@@ -140,6 +144,9 @@ class StateStore extends EventEmitter {
     this._idleScreenSince = new Map(); // room id -> when its terminal started to look idle
     this._busyScans = new Map(); // room id -> consecutive scans that showed the working spinner
     this.staleWorkingMs = options.staleWorkingMs ?? STALE_WORKING_MS;
+    this.promptWatchMs = options.promptWatchMs ?? PROMPT_WATCH_MS;
+    this.promptWatchIntervalMs = options.promptWatchIntervalMs ?? PROMPT_WATCH_INTERVAL_MS;
+    this._promptWatches = new Map(); // room id -> { timer, until, needles }
     this._ensureDataDir();
     this._loadFromDisk();
   }
@@ -1503,17 +1510,67 @@ class StateStore extends EventEmitter {
       if (session.recentEvents.length > 30) session.recentEvents.length = 30;
       session.updatedAt = at;
       this._emitChange('prompt_queued', { sessionId: session.id });
+      this._watchForPrompt(session, prompt);
       return session;
     }
     // A background run works while the terminal (if any) sits idle: the idle-screen check must
     // not take its room for idle (see _settleIfIdle). Its Stop clears this.
     if (!viaTerminal) session.backgroundRunAt = new Date(this._now()).toISOString();
-    return this.processHookEvent({
+    const updated = this.processHookEvent({
       session_id: session.id,
       cwd: session.cwd,
       hook_event_name: 'UserPromptSubmit',
       prompt,
     });
+    this._watchForPrompt(session, prompt);
+    return updated;
+  }
+
+  /**
+   * Claude Code writes a prompt into its transcript a moment after the terminal takes it, which
+   * is after the room was marked working above. The chat shows the transcript, so left alone the
+   * room reads "thinking" with the message missing until a hook or the next terminal scan
+   * (about 2 s) happens to read the file again. Reading it every PROMPT_WATCH_INTERVAL_MS until
+   * the text is in (or PROMPT_WATCH_MS has passed) closes that gap. Real time, not `_now`: this
+   * waits on another process.
+   */
+  _watchForPrompt(session, text) {
+    const needle = String(text || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find(Boolean);
+    if (!needle || session.lifecycle === 'history') return;
+    const key = needle.slice(0, 60);
+    const watch = this._promptWatches.get(session.id) || { timer: null, until: 0, needles: new Set() };
+    watch.needles.add(key);
+    watch.until = Date.now() + this.promptWatchMs;
+    this._promptWatches.set(session.id, watch);
+    if (watch.timer) return;
+    watch.timer = setInterval(() => this._tickPromptWatch(session.id), this.promptWatchIntervalMs);
+    watch.timer.unref();
+  }
+
+  _tickPromptWatch(sessionId) {
+    const watch = this._promptWatches.get(sessionId);
+    const session = this.sessions.get(sessionId);
+    const stop = () => {
+      clearInterval(watch.timer);
+      this._promptWatches.delete(sessionId);
+    };
+    if (!watch) return;
+    if (!session || Date.now() > watch.until) return stop();
+    const before = session.screenPreview;
+    const queuedBefore = JSON.stringify(session.queuedMessages || []);
+    this._enrichSessionFromTranscript(session);
+    const shown = (needle) =>
+      String(session.screenPreview || '').includes(`🧑 คุณ: ${needle}`) ||
+      (session.queuedMessages || []).some((q) => String(q).includes(needle));
+    for (const needle of [...watch.needles]) if (shown(needle)) watch.needles.delete(needle);
+    if (session.screenPreview !== before || JSON.stringify(session.queuedMessages || []) !== queuedBefore) {
+      session.updatedAt = new Date(this._now()).toISOString();
+      this._emitChange('transcript_updated', { sessionId });
+    }
+    if (!watch.needles.size) stop();
   }
 
   /** Claude asked AskUserQuestion: show every question, exactly as written; the screen adds the cursor. */

@@ -25,12 +25,16 @@ const MAX_RUNS = 300;
 const MAX_STEPS = 30;
 const MAX_NOTE = 2000;
 const MAX_COMMENT = 20000;
-const MAX_DESCRIPTION = 6000;
-const MAX_COMMENT_TEXT = 1500;
+// The card's text goes to a file the prompt points at (see buildCardContext): typed into a
+// console, a long prompt can outrun the bridge's wait and arrive with its Enter swallowed.
+const MAX_DESCRIPTION = 20000;
+const MAX_COMMENT_TEXT = 4000;
+const CONTEXT_DIR = 'gora-cards';
 const PROMPT_COMMENTS = 5;
 const MAX_DETAILS = 100; // cards whose detail is cached
 const KEY_RE = /^[A-Za-z][A-Za-z0-9_]{0,40}-\d{1,9}$/;
 const STEP_STATES = new Set(['running', 'answered', 'failed']);
+const CANCELLED_REASON = 'ยกเลิกแล้ว Claude อาจยังทำต่อในห้อง กด "หยุด (Esc)" ในห้องแชทถ้าต้องการหยุด';
 const SEPARATOR = ' ‖ ';
 
 const RULES =
@@ -104,12 +108,46 @@ function cardUrl(webBase, key) {
   return `${String(webBase).replace(/\/+$/, '')}/work-items/${encodeURIComponent(key)}`;
 }
 
+/** Where a card's text is written for the room to read: `<dataDir>/gora-cards/<KEY>.md`. */
+function cardContextPath(dataDir, key) {
+  return path.join(dataDir, CONTEXT_DIR, `${parseKey(key)}.md`);
+}
+
 /**
- * The one-line prompt for a step: the card (key, summary, type, status, priority, link), its
- * description and latest comments as text, then the step's task, the person's note and the
- * rules (Gora is read-only; end with the summary section). Long context first, the ask last.
+ * The card as a Markdown file for Claude to read: key, summary, type, status, priority, link, the
+ * description and the latest comments (newest first), line breaks kept.
  */
-function buildStepPrompt({ kind, note = '', card, comments = [], webBase = DEFAULT_WEB_BASE }) {
+function buildCardContext({ card, comments = [], webBase = DEFAULT_WEB_BASE }) {
+  const line = (v) => String(v ?? '').replace(/\s+/g, ' ').trim();
+  const description = clip(String(card.description || '').replace(/\r\n?/g, '\n').trim(), MAX_DESCRIPTION);
+  const latest = comments.slice(0, PROMPT_COMMENTS);
+  const commentBlocks = latest.map((c, i) => {
+    const day = c.createdAt ? ` · ${String(c.createdAt).slice(0, 10)}` : '';
+    const text = clip(String(c.text || '').replace(/\r\n?/g, '\n').trim(), MAX_COMMENT_TEXT) || '(ว่าง)';
+    return `### [${i + 1}] ${line(c.authorName) || 'ไม่ทราบชื่อ'}${day}\n\n${text}`;
+  });
+  return [
+    `# ${card.key} · ${line(card.summary)}`,
+    [
+      `- ประเภท: ${line(card.typeName) || '-'}`,
+      `- สถานะ: ${line(card.statusName) || '-'}`,
+      `- ความสำคัญ: ${line(card.priorityName) || '-'}`,
+      `- ลิงก์: ${cardUrl(webBase, card.key)}`,
+    ].join('\n'),
+    '## รายละเอียด',
+    description || '(ไม่มี)',
+    latest.length ? `## คอมเมนต์ล่าสุด ${latest.length} รายการ (ใหม่สุดก่อน)` : '## คอมเมนต์ล่าสุด',
+    commentBlocks.length ? commentBlocks.join('\n\n') : '(ยังไม่มี)',
+  ].join('\n\n') + '\n';
+}
+
+/**
+ * The one-line prompt for a step: the card's key, summary, type, status, priority and link, the
+ * file holding its description and comments (buildCardContext), then the step's task, the
+ * person's note and the rules (Gora is read-only; end with the summary section). It stays short
+ * however long the card is.
+ */
+function buildStepPrompt({ kind, note = '', card, contextFile, webBase = DEFAULT_WEB_BASE }) {
   const spec = STEP_KINDS[kind];
   const meta = [
     `การ์ด: ${card.key} "${oneLine(card.summary)}"`,
@@ -118,22 +156,11 @@ function buildStepPrompt({ kind, note = '', card, comments = [], webBase = DEFAU
     `ความสำคัญ: ${oneLine(card.priorityName) || '-'}`,
     `ลิงก์: ${cardUrl(webBase, card.key)}`,
   ].join(' · ');
-  const description = oneLine(clip(String(card.description || '').trim(), MAX_DESCRIPTION));
-  const latest = comments.slice(0, PROMPT_COMMENTS);
-  const commentText = latest.length
-    ? `คอมเมนต์ล่าสุด ${latest.length} รายการ (ใหม่สุดก่อน): ${latest
-        .map((c, i) => {
-          const day = c.createdAt ? ` ${String(c.createdAt).slice(0, 10)}` : '';
-          return `[${i + 1}] ${oneLine(c.authorName) || 'ไม่ทราบชื่อ'}${day}: ${oneLine(clip(String(c.text || '').trim(), MAX_COMMENT_TEXT)) || '(ว่าง)'}`;
-        })
-        .join(' ')}`
-    : 'คอมเมนต์ล่าสุด: (ยังไม่มี)';
   const cleanNote = oneLine(note);
   const parts = [
     `🎫 การ์ด Gora ${card.key} · ขั้น: ${spec.label}`,
     meta,
-    `รายละเอียด: ${description || '(ไม่มี)'}`,
-    commentText,
+    `รายละเอียดการ์ดและคอมเมนต์ล่าสุดอยู่ในไฟล์ ${contextFile} อ่านไฟล์นี้ก่อนเริ่ม`,
     oneLine(spec.task(cleanNote)),
   ];
   if (cleanNote && !spec.needsNote) parts.push(`ข้อความเพิ่มเติมจากผู้ใช้: ${cleanNote}`);
@@ -510,7 +537,10 @@ class GoraDesk {
       error: null,
       comment: null,
     };
-    const prompt = buildStepPrompt({ kind: step.kind, note, card: detail.card, comments: detail.comments, webBase: this.config.webBase });
+    const contextFile = cardContextPath(this.dataDir, key);
+    fs.mkdirSync(path.dirname(contextFile), { recursive: true });
+    fs.writeFileSync(contextFile, buildCardContext({ card: detail.card, comments: detail.comments, webBase: this.config.webBase }));
+    const prompt = buildStepPrompt({ kind: step.kind, note, card: detail.card, contextFile, webBase: this.config.webBase });
     if (detail.card.summary) run.summary = detail.card.summary;
     run.steps.push(step);
     this._trimSteps(run);
@@ -554,6 +584,20 @@ class GoraDesk {
   // ---------- comments ----------
 
   /** Posts the confirmed Markdown as a comment on the card. The only write this desk makes to Gora. */
+  /**
+   * Gives up on a running step whose Stop never came (a prompt left unsent in the terminal, a lost
+   * hook), so the card can take another step. Claude is not interrupted; Esc in the room does that.
+   */
+  cancelStep(rawKey, stepId) {
+    const key = parseKey(rawKey);
+    const run = this.runs.get(key);
+    const step = run && typeof stepId === 'string' ? run.steps.find((s) => s.id === stepId) : null;
+    if (!step) throw new DeskError(404, 'ไม่พบขั้นนี้ในการ์ด');
+    if (step.state !== 'running') throw new DeskError(409, 'ขั้นนี้ไม่ได้กำลังทำอยู่');
+    this._fail(run, step, CANCELLED_REASON);
+    return this._runCopy(key);
+  }
+
   async postComment(rawKey, body = {}) {
     const key = parseKey(rawKey);
     if (typeof body.stepId !== 'string' || !body.stepId) throw new DeskError(400, 'ไม่ได้ระบุขั้นที่จะส่ง');
@@ -830,6 +874,8 @@ module.exports = {
   CONFIG_FILE,
   RUNS_FILE,
   buildStepPrompt,
+  buildCardContext,
+  cardContextPath,
   buildDraft,
   parseKey,
 };

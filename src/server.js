@@ -1202,7 +1202,7 @@ function createMissionControlServer(options = {}) {
           return sendDeskError(res, err);
         }
       }
-      const goraCard = /^\/api\/gora\/cards\/([^/]+)(?:\/(room|open-room|steps|comment))?$/.exec(pathname);
+      const goraCard = /^\/api\/gora\/cards\/([^/]+)(?:\/(room|open-room|steps|cancel|comment))?$/.exec(pathname);
       if (goraCard) {
         let key = '';
         try {
@@ -1221,6 +1221,7 @@ function createMissionControlServer(options = {}) {
             if (action === 'steps') {
               return sendJson(res, 200, { ok: true, run: await goraDesk.startStep(key, { kind: body.kind, note: body.note }) });
             }
+            if (action === 'cancel') return sendJson(res, 200, { ok: true, run: goraDesk.cancelStep(key, body.stepId) });
             // The only route that writes to Gora: the comment the person confirmed.
             const posted = await goraDesk.postComment(key, { stepId: body.stepId, body: body.body, again: body.again });
             return sendJson(res, 200, { ok: true, ...posted });

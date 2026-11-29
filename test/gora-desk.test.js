@@ -15,7 +15,7 @@ process.env.USERPROFILE = isolatedHome;
 
 const { EventEmitter } = require('events');
 const { GoraClient, GoraError } = require('../src/gora-client');
-const { GoraDesk, DeskError, STEP_KINDS, FOOTER, buildStepPrompt, buildDraft } = require('../src/gora-desk');
+const { GoraDesk, DeskError, STEP_KINDS, FOOTER, buildStepPrompt, buildDraft, buildCardContext, cardContextPath } = require('../src/gora-desk');
 
 const GOOD_TOKEN = 'gora-pat-good';
 const settle = () => new Promise((r) => setImmediate(r));
@@ -202,10 +202,13 @@ const promptComments = [
   { authorName: 'สมหญิง', createdAt: '2026-11-28T08:00:00Z', text: 'แนบ log แล้ว' },
 ];
 
+const contextFile = 'C:\\Users\\me\\.agent-mission-control\\gora-cards\\VENIO-35203.md';
+
 function testPromptAndDraft() {
   for (const kind of Object.keys(STEP_KINDS)) {
-    const prompt = buildStepPrompt({ kind, note: 'ดูไฟล์ auth.js', card: promptCard, comments: promptComments, webBase: 'https://gora.go5.li' });
+    const prompt = buildStepPrompt({ kind, note: 'ดูไฟล์ auth.js', card: promptCard, contextFile, webBase: 'https://gora.go5.li' });
     assert.ok(!/[\r\n]/.test(prompt), `${kind}: one line (console input submits on a newline)`);
+    assert.ok(!prompt.includes('เปิดหน้า login'), `${kind}: the description stays in the file, not the typed prompt`);
     for (const part of [
       'VENIO-35203',
       'หน้า login ค้าง',
@@ -213,9 +216,7 @@ function testPromptAndDraft() {
       'สถานะ: In Progress',
       'ความสำคัญ: High',
       'ลิงก์: https://gora.go5.li/work-items/VENIO-35203',
-      '## ขั้นตอน ⏎ - เปิดหน้า login ⏎ - กด submit สองครั้ง',
-      'สมชาย 2026-11-29: ยังเจออยู่ ⏎ บน Chrome',
-      'สมหญิง 2026-11-28: แนบ log แล้ว',
+      `อยู่ในไฟล์ ${contextFile} อ่านไฟล์นี้ก่อนเริ่ม`,
       'Gora เป็นแบบอ่านอย่างเดียว',
       'ห้ามคอมเมนต์',
       'ห้ามเปลี่ยนสถานะ',
@@ -227,25 +228,41 @@ function testPromptAndDraft() {
       assert.ok(prompt.includes(part), `${kind} prompt carries "${part}"`);
     }
   }
-  const investigate = buildStepPrompt({ kind: 'investigate', card: promptCard, comments: [] });
+  const investigate = buildStepPrompt({ kind: 'investigate', card: promptCard, contextFile });
   assert.ok(investigate.includes('root cause') && investigate.includes('ห้ามแก้โค้ด'));
-  assert.ok(investigate.includes('คอมเมนต์ล่าสุด: (ยังไม่มี)'));
   assert.ok(!investigate.includes('ข้อความเพิ่มเติมจากผู้ใช้'), 'no note, no note part');
-  assert.ok(buildStepPrompt({ kind: 'fix', card: promptCard }).includes('ห้าม push'));
-  const ask = buildStepPrompt({ kind: 'ask', note: 'เขียนเทสให้ฟังก์ชัน login', card: promptCard });
+  assert.ok(buildStepPrompt({ kind: 'fix', card: promptCard, contextFile }).includes('ห้าม push'));
+  const ask = buildStepPrompt({ kind: 'ask', note: 'เขียนเทสให้ฟังก์ชัน login', card: promptCard, contextFile });
   assert.ok(ask.includes('คำสั่งจากผู้ใช้: เขียนเทสให้ฟังก์ชัน login'), 'ask: the note is the instruction');
   assert.ok(!ask.includes('ข้อความเพิ่มเติมจากผู้ใช้'));
 
-  // Description cut at 6000 characters, each comment at 1500, at most five comments.
-  const long = buildStepPrompt({
-    kind: 'plan',
-    card: { ...promptCard, description: 'ด'.repeat(7000) },
-    comments: Array.from({ length: 7 }, (_, i) => ({ authorName: `คนที่${i + 1}`, text: 'ค'.repeat(2000) })),
-  });
-  assert.ok(long.includes(`${'ด'.repeat(5999)}…`) && !long.includes('ด'.repeat(6000)), 'description cut at 6000');
-  assert.ok(long.includes(`${'ค'.repeat(1499)}…`) && !long.includes('ค'.repeat(1500)), 'comment cut at 1500');
-  assert.ok(long.includes('คนที่5') && !long.includes('คนที่6'), 'five comments');
-  assert.ok(buildStepPrompt({ kind: 'plan', card: { ...promptCard, description: '' } }).includes('รายละเอียด: (ไม่มี)'));
+  // The card file: line breaks kept, comments newest first with author and day.
+  const context = buildCardContext({ card: promptCard, comments: promptComments, webBase: 'https://gora.go5.li' });
+  for (const part of [
+    '# VENIO-35203 · หน้า login ค้าง',
+    '- ประเภท: Bug',
+    '- ลิงก์: https://gora.go5.li/work-items/VENIO-35203',
+    '## ขั้นตอน\n\n- เปิดหน้า login\n- กด submit สองครั้ง',
+    '### [1] สมชาย · 2026-11-29\n\nยังเจออยู่\nบน Chrome',
+    '### [2] สมหญิง · 2026-11-28\n\nแนบ log แล้ว',
+  ]) {
+    assert.ok(context.includes(part), `the card file carries ${JSON.stringify(part)}`);
+  }
+  const bare = buildCardContext({ card: { ...promptCard, description: '' }, comments: [] });
+  assert.ok(bare.includes('## รายละเอียด\n\n(ไม่มี)') && bare.includes('## คอมเมนต์ล่าสุด\n\n(ยังไม่มี)'));
+
+  // In the file: description cut at 20000 characters, each comment at 4000, at most five comments.
+  const longCard = { ...promptCard, description: 'ด'.repeat(25000) };
+  const longComments = Array.from({ length: 7 }, (_, i) => ({ authorName: `คนที่${i + 1}`, text: 'ค'.repeat(5000) }));
+  const longContext = buildCardContext({ card: longCard, comments: longComments });
+  assert.ok(longContext.includes(`${'ด'.repeat(19999)}…`) && !longContext.includes('ด'.repeat(20000)), 'description cut at 20000');
+  assert.ok(longContext.includes(`${'ค'.repeat(3999)}…`) && !longContext.includes('ค'.repeat(4000)), 'comment cut at 4000');
+  assert.ok(longContext.includes('คนที่5') && !longContext.includes('คนที่6'), 'five comments');
+  // ...while the typed prompt stays short however long the card is.
+  const longPrompt = buildStepPrompt({ kind: 'plan', note: 'ดูไฟล์ auth.js', card: longCard, contextFile });
+  assert.ok(longPrompt.length < 1500, `the typed prompt stays short (${longPrompt.length} characters)`);
+  assert.strictEqual(path.basename(cardContextPath('C:\\data', 'venio-35203')), 'VENIO-35203.md');
+  assert.throws(() => cardContextPath('C:\\data', '..\\evil-1'), /รหัสการ์ด/);
 
   // The draft: the summary section (heading dropped), else the whole answer; with the footer.
   assert.strictEqual(
@@ -507,8 +524,11 @@ async function testStepsAndMirror(gora) {
   assert.strictEqual(bridge.calls.length, 1);
   assert.strictEqual(bridge.calls[0].sessionId, 'room-a');
   assert.deepStrictEqual(bridge.calls[0].opts, { noQueue: true });
-  assert.ok(bridge.calls[0].text.includes('VENIO-3') && bridge.calls[0].text.includes('กด submit สองครั้งแล้วค้าง ⏎ เกิดบน Chrome'));
-  assert.ok(bridge.calls[0].text.includes('สมชาย 2026-11-29: ยังเจออยู่'), 'fresh comments in the prompt');
+  const cardFile = cardContextPath(desk.dataDir, 'VENIO-3');
+  assert.ok(bridge.calls[0].text.includes('VENIO-3') && bridge.calls[0].text.includes(cardFile), 'the prompt points at the card file');
+  const written = fs.readFileSync(cardFile, 'utf8');
+  assert.ok(written.includes('กด submit สองครั้งแล้วค้าง') && written.includes('เกิดบน Chrome'), 'the card file holds the fresh description');
+  assert.ok(written.includes('สมชาย · 2026-11-29') && written.includes('ยังเจออยู่'), 'and the fresh comments');
   assert.ok(bridge.calls[0].text.includes('เน้น auth.js'));
   const step = run.steps[0];
   assert.deepStrictEqual(Object.keys(step).sort(), ['answer', 'answeredAt', 'comment', 'draft', 'error', 'id', 'kind', 'note', 'sentAt', 'state']);
@@ -620,6 +640,33 @@ async function testStepsAndMirror(gora) {
   assert.strictEqual(desk.runs.get('VENIO-1').steps.length, 1);
   assert.strictEqual(bridge.calls.length, sentBefore + 1);
   desk.stop();
+}
+
+/** A step whose Stop never comes can be given up on; a late Stop then answers nothing. */
+async function testCancel(gora) {
+  const ctx = await configuredDesk(gora);
+  const { desk, store, bridge } = ctx;
+  store.addRoom('room-c', { cwd: fs.mkdtempSync(path.join(isolatedHome, 'repo-')) });
+  await desk.bindRoom('VENIO-3', 'room-c');
+  ctx.transcripts.set('room-c', 'คำตอบรอบก่อน');
+  let run = await desk.startStep('VENIO-3', { kind: 'investigate' });
+  const first = run.steps[0];
+  await expectDeskError(() => desk.cancelStep('VENIO-3', 'step-nope'), 404, 'cancel: unknown step');
+  await expectDeskError(() => desk.cancelStep('VENIO-404', first.id), 404, 'cancel: a card with no run');
+  run = desk.cancelStep('VENIO-3', first.id);
+  assert.strictEqual(run.steps[0].state, 'failed');
+  assert.ok(/ยกเลิกแล้ว/.test(run.steps[0].error));
+  assert.strictEqual(store.sessions.get('room-c').card.state, 'failed', 'the room mirror follows');
+  await expectDeskError(() => desk.cancelStep('VENIO-3', first.id), 409, 'cancel: not running any more');
+  store.stop('room-c', 'คำตอบที่มาช้า');
+  run = (await desk.getCard('VENIO-3')).run;
+  assert.strictEqual(run.steps[0].state, 'failed', 'a late Stop does not revive a cancelled step');
+  assert.strictEqual(run.steps[0].answer, null);
+  run = await desk.startStep('VENIO-3', { kind: 'plan' });
+  assert.strictEqual(run.steps.length, 2);
+  assert.strictEqual(run.steps[1].state, 'running', 'the card takes a new step after a cancel');
+  assert.strictEqual(bridge.calls.length, 2);
+  assert.deepStrictEqual(gora.state.posted, [], 'cancelling writes nothing to Gora');
 }
 
 async function testComments(gora) {
@@ -921,6 +968,7 @@ async function run() {
     testPromptAndDraft();
     await testConfigAndCards(gora);
     await testStepsAndMirror(gora);
+    await testCancel(gora);
     await testComments(gora);
     await testPersistence(gora);
     await testHttp(gora);

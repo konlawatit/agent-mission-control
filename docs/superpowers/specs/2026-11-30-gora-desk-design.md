@@ -75,8 +75,12 @@ Step kinds are one table (`STEP_KINDS`), each with a Thai label and a prompt bui
 | `fix` | เริ่มแก้ไข | Work on a new branch from the main branch (unless already on one for this card), make the fix, run the tests, report what changed and how it was verified. No push, no merge. |
 | `ask` | สั่งเอง | My own instruction, with the same card context. |
 
-Every prompt carries the card's key, summary, type, status, priority, link, description (as text,
-cut at 6000 characters) and its five latest comments (as text, cut at 1500 characters each). It
+Before each step the server writes the card to `<dataDir>/gora-cards/<KEY>.md`: key, summary, type,
+status, priority, link, the description (as text, cut at 20000 characters) and the five latest
+comments (as text, cut at 4000 characters each). The typed prompt carries the key, summary, type,
+status, priority and link, and points at that file, so it stays under 1500 characters however long
+the card is. Typed into a console, a long prompt can outrun the bridge's 5 s wait for Claude to read
+it, and its Enter then lands inside the text and nothing is sent. The prompt
 says: Gora is read-only for you here; you may read the card with the Gora tools if you have them,
 but do not comment, change status or start an agent session; the person posts after review. It asks
 Claude to end with a section headed `## สรุปสำหรับการ์ด` written so it can go on the card as-is.
@@ -102,6 +106,8 @@ appended to the draft; I can edit or delete it before posting.
    a terminal, room busy (status `working`), a step already running, usage hold.
 5. **Answer.** On the room's next `Stop` hook the step becomes `answered`, with the reply and its
    draft. The room closing or being archived fails a running step.
+   A running step whose `Stop` never comes can be cancelled from the card ("ยกเลิกขั้นนี้"). That only
+   frees the card for the next step; Claude is not interrupted (Esc in the room does that).
 6. **Post.** "ส่งเป็น comment" opens a dialog with the draft in an editable box, the card key and a
    preview. Only the dialog's confirm button posts. On success the step shows when it was posted;
    on failure the dialog stays open with the error. A posted step can be posted again only on
@@ -127,6 +133,7 @@ appended to the draft; I can edit or delete it before posting.
 | `POST /api/gora/cards/:key/room` `{ sessionId }` | Bind a live room; remembers its folder for the project |
 | `POST /api/gora/cards/:key/open-room` `{ cwd }` | Open a terminal room in that folder and bind it |
 | `POST /api/gora/cards/:key/steps` `{ kind, note }` | Start a step |
+| `POST /api/gora/cards/:key/cancel` `{ stepId }` | Give up on a running step |
 | `POST /api/gora/cards/:key/comment` `{ stepId, body }` | Post the confirmed comment |
 
 ## Not in this version

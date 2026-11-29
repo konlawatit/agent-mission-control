@@ -4488,7 +4488,7 @@ function goraHeadHtml(d) {
     </div>
     <div class="gd-section">
       <div class="gd-label">รายละเอียด</div>
-      ${c.description ? `<div class="gd-text">${escapeHtml(c.description)}</div>` : '<p class="gd-hint">การ์ดนี้ไม่มีรายละเอียด</p>'}
+      ${c.description ? `<div class="gd-md">${renderMarkdown(c.description)}</div>` : '<p class="gd-hint">การ์ดนี้ไม่มีรายละเอียด</p>'}
     </div>`;
 }
 
@@ -4547,7 +4547,8 @@ function goraStepHtml(key, s, room) {
   const note = s.note ? `<p class="gd-step-note">${escapeHtml(s.note)}</p>` : '';
   let body;
   if (s.state === 'running') {
-    body = `<p class="gd-hint">Claude กำลังทำในห้อง ${escapeHtml(room ? room.room : '')} คำตอบจะขึ้นที่นี่เมื่อจบรอบ</p>`;
+    body = `<p class="gd-hint">Claude กำลังทำในห้อง ${escapeHtml(room ? room.room : '')} คำตอบจะขึ้นที่นี่เมื่อจบรอบ</p>
+      <div class="gd-actions"><button class="btn btn-ghost btn-sm" ${act('goraCancel', key, s.id)} title="ใช้เมื่อขั้นนี้ค้าง เช่น ข้อความยังไม่ถูกส่งใน terminal">ยกเลิกขั้นนี้</button></div>`;
   } else if (s.state === 'failed') {
     body = `<p class="gd-err">${escapeHtml(s.error || 'ไม่สำเร็จ')}</p>`;
   } else {
@@ -4584,7 +4585,7 @@ function goraCommentsHtml(d) {
     .map(
       (c) => `<div class="gd-comment">
         <div class="gd-c-head"><b>${escapeHtml(c.authorName || 'ไม่ทราบชื่อ')}</b>${c.authorIsServiceAccount ? '<span class="pill">บอท</span>' : ''}<span>${escapeHtml(autoTime(c.createdAt, true))}</span></div>
-        <div class="gd-text">${escapeHtml(c.text || '')}</div>
+        <div class="gd-md">${renderMarkdown(c.text || '')}</div>
       </div>`
     )
     .join('');
@@ -4917,6 +4918,16 @@ Object.assign(Actions, {
     } else {
       toast(r.data.error || `ส่งไม่สำเร็จ (${r.status || 'เชื่อมต่อเซิร์ฟเวอร์ไม่ได้'})`, r.status === 423 ? 'warn' : 'err');
       if (r.status === 502) goraLoadCard(key); // an undelivered prompt is recorded as a failed step
+    }
+    renderGora();
+  },
+  async goraCancel(key, stepId) {
+    const r = await postJson(`${goraCardUrl(key)}/cancel`, { stepId });
+    if (r.ok) {
+      goraTakeRun(key, r.data.run);
+      toast('ยกเลิกขั้นนี้แล้ว สั่งขั้นใหม่ได้เลย');
+    } else {
+      toast(r.data.error || `ยกเลิกไม่สำเร็จ (${r.status || 'เชื่อมต่อเซิร์ฟเวอร์ไม่ได้'})`, 'err');
     }
     renderGora();
   },

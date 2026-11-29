@@ -714,6 +714,206 @@ async function testPersistence(gora) {
   assert.ok(!JSON.stringify(file).includes(GOOD_TOKEN), 'the runs file holds no token');
 }
 
+// ---------------------------------------------------------------------------------------------
+// 4. The /api/gora/* routes, on the real server with a stub bridge
+// ---------------------------------------------------------------------------------------------
+const AMC_TOKEN = 'a'.repeat(48);
+const UUID_A = '5f0c2a8e-1b2c-4d3e-8f90-a1b2c3d4e5f6';
+const auth = { 'X-AMC-Token': AMC_TOKEN };
+const responses = []; // every raw answer, to show the Gora token never left the server
+
+function request(port, { method = 'GET', urlPath, headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, method, path: urlPath, headers }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        responses.push(raw);
+        let json = null;
+        try {
+          json = JSON.parse(raw);
+        } catch {}
+        resolve({ status: res.statusCode, raw, json });
+      });
+    });
+    req.on('error', reject);
+    if (body !== undefined) req.write(typeof body === 'string' ? body : JSON.stringify(body));
+    req.end();
+  });
+}
+const get = (port, urlPath) => request(port, { urlPath, headers: auth });
+const post = (port, urlPath, body) => request(port, { method: 'POST', urlPath, headers: { ...auth, 'Content-Type': 'application/json' }, body });
+
+async function testHttp(gora) {
+  const { createMissionControlServer } = require('../src/server');
+  const { state } = gora;
+  seedCards(state);
+  const dataDir = fs.mkdtempSync(path.join(isolatedHome, 'http-'));
+  const repo = fs.mkdtempSync(path.join(isolatedHome, 'http-repo-'));
+  const { server, store, bridge, usageGuard, goraDesk } = createMissionControlServer({
+    dataDir,
+    token: AMC_TOKEN,
+    disableScanner: true,
+    offlineFile: path.join(dataDir, 'offline-events.jsonl'),
+    goraDeskOptions: { apiBase: gora.url, saveDebounceMs: 5 },
+  });
+  assert.ok(goraDesk instanceof GoraDesk, 'the desk is exposed');
+  // Never a real claude / wt.exe: the bridge's outward calls are recorded instead.
+  const sent = [];
+  const opened = [];
+  bridge.dispatchCommand = async (sessionId, text, opts = {}) => {
+    sent.push({ sessionId, text, opts });
+    return { ok: true, delivered: true, message: 'ส่งแล้ว' };
+  };
+  bridge.openTerminalTab = async (sessionId, opts) => {
+    opened.push({ sessionId, opts });
+    return { ok: true, launcher: 'windows-terminal', message: 'เปิดแท็บแล้ว' };
+  };
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+
+  try {
+    let res = await request(port, { urlPath: '/api/gora/status' });
+    assert.strictEqual(res.status, 401, 'behind the API token like every /api route');
+
+    res = await get(port, '/api/gora/status');
+    assert.deepStrictEqual(res.json, { ok: true, configured: false, me: null, webBase: 'https://gora.go5.li' });
+    res = await get(port, '/api/gora/cards');
+    assert.strictEqual(res.status, 409);
+    assert.ok(res.json.error.includes('Gora'));
+
+    // Saving a token: checked with GET /api/me, a null userId refused.
+    res = await post(port, '/api/gora/config', { token: 'not-a-real-token' });
+    assert.strictEqual(res.status, 400);
+    assert.ok(/[฀-๿]/.test(res.json.error));
+    res = await post(port, '/api/gora/config', { token: GOOD_TOKEN });
+    assert.strictEqual(res.status, 200, res.raw);
+    assert.deepStrictEqual(res.json, { ok: true, configured: true, me: { id: 'u-1', name: 'คนทดสอบ' }, webBase: 'https://gora.go5.li' });
+    assert.ok(state.requests.some((r) => r.path === '/api/me' && r.auth === `Bearer ${GOOD_TOKEN}`));
+    res = await get(port, '/api/gora/status');
+    assert.deepStrictEqual(Object.keys(res.json).sort(), ['configured', 'me', 'ok', 'webBase'], 'status says only this');
+    res = await get(port, '/api/gora/config');
+    assert.strictEqual(res.status, 404, 'no route reads the config back');
+
+    // Cards.
+    res = await get(port, '/api/gora/cards');
+    assert.strictEqual(res.status, 200);
+    assert.deepStrictEqual(res.json.cards.map((c) => c.key), ['VENIO-3', 'VENIO-2', 'VENIO-1']);
+    assert.ok(res.json.fetchedAt);
+    res = await get(port, '/api/gora/cards?refresh=1');
+    assert.strictEqual(res.status, 200);
+    res = await get(port, '/api/gora/cards/VENIO-3');
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(res.json.card.description, 'กด submit สองครั้งแล้วค้าง\n\nเกิดบน Chrome');
+    assert.strictEqual(res.json.comments[0].text, 'ยังเจออยู่');
+    assert.strictEqual(res.json.run, null);
+    res = await get(port, '/api/gora/cards/VENIO-404');
+    assert.strictEqual(res.status, 502, 'a Gora error is a 502');
+    assert.strictEqual(res.json.goraStatus, 404);
+    assert.ok(res.json.error.includes('ไม่พบการ์ด VENIO-404'), "with Gora's message");
+    res = await get(port, '/api/gora/cards/not%20a%20key');
+    assert.strictEqual(res.status, 400);
+    res = await post(port, '/api/gora/cards/VENIO-3', {});
+    assert.strictEqual(res.status, 405);
+
+    // A new terminal room for the card; its terminal reports in through the hooks.
+    res = await post(port, '/api/gora/cards/VENIO-3/steps', { kind: 'investigate' });
+    assert.strictEqual(res.status, 409, 'no room bound');
+    res = await post(port, '/api/gora/cards/VENIO-3/open-room', { cwd: repo });
+    assert.strictEqual(res.status, 200, res.raw);
+    const roomId = res.json.sessionId;
+    assert.strictEqual(res.json.run.sessionId, roomId);
+    assert.strictEqual(res.json.launchResult.ok, true);
+    assert.deepStrictEqual(opened, [{ sessionId: roomId, opts: { cwd: repo, room: 'VENIO-3 การ์ดที่ 3', autoRunClaude: true } }]);
+    assert.strictEqual(store.sessions.get(roomId).cwd, repo);
+    assert.strictEqual(store.sessions.get(roomId).card.key, 'VENIO-3');
+    res = await post(port, '/api/gora/cards/VENIO-3/steps', { kind: 'investigate' });
+    assert.strictEqual(res.status, 409, 'no terminal yet');
+    assert.ok(res.json.error.includes('terminal'));
+    res = await post(port, '/api/hook', { session_id: UUID_A, cwd: repo, hook_event_name: 'SessionStart', claude_pid: 51515 });
+    assert.strictEqual(res.json.sessionId, roomId, 'the hook found the card room');
+
+    // Usage hold: 423, like /api/session/command.
+    const realHolding = usageGuard.isHolding;
+    usageGuard.isHolding = () => true;
+    res = await post(port, '/api/gora/cards/VENIO-3/steps', { kind: 'investigate' });
+    assert.strictEqual(res.status, 423);
+    assert.strictEqual(res.json.held, true);
+    usageGuard.isHolding = realHolding;
+
+    // A step, then the Stop that answers it.
+    res = await post(port, '/api/gora/cards/VENIO-3/steps', { kind: 'investigate', note: 'เริ่มที่ login' });
+    assert.strictEqual(res.status, 200, res.raw);
+    assert.strictEqual(res.json.run.steps[0].state, 'running');
+    assert.strictEqual(sent.length, 1);
+    assert.strictEqual(sent[0].sessionId, roomId);
+    assert.deepStrictEqual(sent[0].opts, { noQueue: true });
+    assert.ok(sent[0].text.includes('VENIO-3') && sent[0].text.includes('เริ่มที่ login'));
+    res = await get(port, '/api/state');
+    assert.deepStrictEqual(res.json.sessions.find((s) => s.id === roomId).card, {
+      key: 'VENIO-3',
+      summary: 'การ์ดที่ 3',
+      stepKind: 'investigate',
+      stepLabel: 'หา root cause',
+      state: 'running',
+    });
+    res = await post(port, '/api/gora/cards/VENIO-3/steps', { kind: 'plan' });
+    assert.strictEqual(res.status, 409, 'a step already running');
+    await post(port, '/api/hook', {
+      session_id: UUID_A,
+      cwd: repo,
+      hook_event_name: 'Stop',
+      last_assistant_message: 'ไล่แล้ว\n## สรุปสำหรับการ์ด\nสาเหตุคือ **cache**',
+    });
+    res = await get(port, '/api/gora/cards/VENIO-3');
+    const step = res.json.run.steps[0];
+    assert.strictEqual(step.state, 'answered');
+    assert.strictEqual(step.draft, `สาเหตุคือ **cache**\n\n${FOOTER}`);
+    assert.strictEqual(res.json.folder, repo, 'the folder is remembered for the project');
+    assert.deepStrictEqual(state.posted, [], 'nothing is posted until the person confirms');
+
+    // Binding a live room by id.
+    const other = store.getOrCreateSession('room-live', { cwd: repo, pid: 777 });
+    res = await post(port, '/api/gora/cards/VENIO-2/room', { sessionId: other.id });
+    assert.strictEqual(res.status, 200, res.raw);
+    assert.strictEqual(res.json.run.sessionId, other.id);
+    res = await post(port, '/api/gora/cards/VENIO-2/room', { sessionId: 'room-nope' });
+    assert.strictEqual(res.status, 404);
+
+    // The comment: only this route posts, with the body the person confirmed.
+    res = await post(port, '/api/gora/cards/VENIO-3/comment', { stepId: step.id, body: '' });
+    assert.strictEqual(res.status, 400);
+    res = await post(port, '/api/gora/cards/VENIO-3/comment', { stepId: step.id, body: 'สาเหตุคือ **cache** (แก้แล้ว)' });
+    assert.strictEqual(res.status, 200, res.raw);
+    assert.strictEqual(res.json.comment.commentId, 'c-1');
+    assert.strictEqual(state.posted.length, 1);
+    assert.deepStrictEqual(JSON.parse(state.posted[0].body), {
+      type: 'doc',
+      content: [{ type: 'paragraph', content: [{ type: 'text', text: 'สาเหตุคือ ' }, { type: 'text', text: 'cache', marks: [{ type: 'strong' }] }, { type: 'text', text: ' (แก้แล้ว)' }] }],
+    });
+    res = await post(port, '/api/gora/cards/VENIO-3/comment', { stepId: step.id, body: 'ซ้ำ' });
+    assert.strictEqual(res.status, 409, 'posted already');
+    state.fail = { method: 'POST', match: /comments$/, status: 403, body: { error: 'ไม่มีสิทธิ์' } };
+    res = await post(port, '/api/gora/cards/VENIO-3/comment', { stepId: step.id, body: 'ซ้ำ', again: true });
+    assert.strictEqual(res.status, 502);
+    assert.strictEqual(res.json.goraStatus, 403);
+    assert.ok(res.json.error.includes('ไม่มีสิทธิ์'));
+    state.fail = null;
+    res = await request(port, { method: 'POST', urlPath: '/api/gora/cards/VENIO-3/comment', headers: { ...auth, 'Content-Type': 'text/plain' }, body: '{}' });
+    assert.strictEqual(res.status, 415, 'JSON only');
+
+    // Signing out.
+    res = await post(port, '/api/gora/config', { token: '' });
+    assert.deepStrictEqual(res.json, { ok: true, configured: false, me: null, webBase: 'https://gora.go5.li' });
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+  assert.ok(fs.existsSync(path.join(dataDir, 'gora-desk.json')), 'runs are written on close');
+  const leaked = responses.filter((raw) => raw.includes(GOOD_TOKEN));
+  assert.deepStrictEqual(leaked, [], 'no answer ever carried the Gora token');
+}
+
 async function run() {
   const gora = await startFakeGora();
   try {
@@ -723,6 +923,7 @@ async function run() {
     await testStepsAndMirror(gora);
     await testComments(gora);
     await testPersistence(gora);
+    await testHttp(gora);
   } finally {
     gora.server.close();
   }

@@ -40,6 +40,8 @@ const { SearchIndex } = require('./search-index');
 const { GROUPS: SLASH_GROUPS, cachedSlashCommands } = require('./slash-commands');
 const { QuestRunner, QuestError } = require('./quest-runner');
 const { classesForClient } = require('./guild-classes');
+const { GoraDesk, DeskError } = require('./gora-desk');
+const { GoraError } = require('./gora-client');
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -119,6 +121,26 @@ function createMissionControlServer(options = {}) {
     usageGuard,
     resolveDirectory: safeDirectory,
     ...(options.questRunnerOptions || {}),
+  });
+  // Gora desk: my Gora cards, one step per prompt over the bridge, answered by the Stop hook.
+  // Made before the offline events below are replayed, so a Stop spooled while closed counts.
+  const goraDesk = new GoraDesk(store, bridge, {
+    usageGuard,
+    resolveDirectory: safeDirectory,
+    openRoom: async ({ cwd, room, goal }) => {
+      const session = createRoom({
+        sessionId: newRoomId(),
+        cwd,
+        room,
+        goal,
+        status: 'idle',
+        statusLabel: 'กำลังเปิด terminal ให้การ์ด Gora',
+      });
+      const launchResult = await bridge.openTerminalTab(session.id, { cwd, room, autoRunClaude: true });
+      store._emitChange('session_spawned', { sessionId: session.id });
+      return { sessionId: session.id, launchResult };
+    },
+    ...(options.goraDeskOptions || {}),
   });
   const publicDir = options.publicDir
     ? path.resolve(options.publicDir)
@@ -393,6 +415,27 @@ function createMissionControlServer(options = {}) {
       error: err.message,
       ...(err.statusCode === 423 ? { held: true } : {}),
     });
+  }
+
+  /** A desk refusal with its own status; a Gora failure as 502 with Gora's status and message. */
+  function sendDeskError(res, err) {
+    if (err instanceof DeskError) {
+      return sendJson(res, err.statusCode, { ok: false, error: err.message, ...(err.statusCode === 423 ? { held: true } : {}) });
+    }
+    if (err instanceof GoraError) {
+      return sendJson(res, 502, {
+        ok: false,
+        error: err.status ? `Gora แจ้งข้อผิดพลาด (${err.status}): ${err.message}` : err.message,
+        goraStatus: err.status,
+      });
+    }
+    throw err;
+  }
+
+  /** A JSON body that must be an object (anything else reads as {}). */
+  async function readObjectBody(req) {
+    const body = await readJsonBody(req);
+    return body && typeof body === 'object' && !Array.isArray(body) ? body : {};
   }
 
   // Automated runs (`claude -p`, Agent SDK) are summarised from their transcripts on request.
@@ -1137,6 +1180,57 @@ function createMissionControlServer(options = {}) {
         }
       }
 
+      // ---------- Gora desk (the "การ์ด Gora" tab) ----------
+      // The token stays on the server: status says only whether one is set and whose it is.
+      if (req.method === 'GET' && pathname === '/api/gora/status') {
+        return sendJson(res, 200, { ok: true, ...goraDesk.status() });
+      }
+      // Body: { token } (checked with Gora's GET /api/me); { token: "" } signs out.
+      if (req.method === 'POST' && pathname === '/api/gora/config') {
+        const body = await readObjectBody(req);
+        try {
+          return sendJson(res, 200, { ok: true, ...(await goraDesk.configure(body.token)) });
+        } catch (err) {
+          return sendDeskError(res, err);
+        }
+      }
+      if (req.method === 'GET' && pathname === '/api/gora/cards') {
+        try {
+          const refresh = parsedUrl.searchParams.get('refresh') === '1';
+          return sendJson(res, 200, { ok: true, ...(await goraDesk.listCards({ refresh })) });
+        } catch (err) {
+          return sendDeskError(res, err);
+        }
+      }
+      const goraCard = /^\/api\/gora\/cards\/([^/]+)(?:\/(room|open-room|steps|comment))?$/.exec(pathname);
+      if (goraCard) {
+        let key = '';
+        try {
+          key = decodeURIComponent(goraCard[1]);
+        } catch {}
+        const action = goraCard[2] || null;
+        try {
+          if (!action && req.method === 'GET') {
+            const refresh = parsedUrl.searchParams.get('refresh') === '1';
+            return sendJson(res, 200, { ok: true, ...(await goraDesk.getCard(key, { refresh })) });
+          }
+          if (action && req.method === 'POST') {
+            const body = await readObjectBody(req);
+            if (action === 'room') return sendJson(res, 200, { ok: true, run: await goraDesk.bindRoom(key, body.sessionId) });
+            if (action === 'open-room') return sendJson(res, 200, { ok: true, ...(await goraDesk.openRoom(key, body.cwd)) });
+            if (action === 'steps') {
+              return sendJson(res, 200, { ok: true, run: await goraDesk.startStep(key, { kind: body.kind, note: body.note }) });
+            }
+            // The only route that writes to Gora: the comment the person confirmed.
+            const posted = await goraDesk.postComment(key, { stepId: body.stepId, body: body.body, again: body.again });
+            return sendJson(res, 200, { ok: true, ...posted });
+          }
+          return sendJson(res, 405, { ok: false, error: 'Method not allowed' });
+        } catch (err) {
+          return sendDeskError(res, err);
+        }
+      }
+
       if (pathname.startsWith('/api/')) {
         return sendJson(res, 404, { ok: false, error: 'Unknown endpoint' });
       }
@@ -1187,11 +1281,12 @@ function createMissionControlServer(options = {}) {
     if (scanner) scanner.stop();
     if (usageGuard) usageGuard.stop();
     questRunner.stop(); // clears its timers and writes guild-quests.json
+    goraDesk.stop(); // writes gora-desk.json
     if (broadcastTimer) clearTimeout(broadcastTimer);
     store.flush();
   });
 
-  return { server, store, bridge, scanner, usageGuard, usageChecker, token, searchIndex, questRunner };
+  return { server, store, bridge, scanner, usageGuard, usageChecker, token, searchIndex, questRunner, goraDesk };
 }
 
 module.exports = { createMissionControlServer };

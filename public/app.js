@@ -38,6 +38,7 @@ const ui = {
   expanded: false,
   headless: false,
   connected: true,
+  modalId: null, // the room open in a modal over the overview (never saved)
 };
 
 const files = { sessionId: null, list: [], signature: '', loading: false, error: null };
@@ -699,6 +700,12 @@ function railOrder() {
 }
 
 function ensureSelection() {
+  // The room open in the overview's modal stays selected, whatever the rail would show.
+  const modal = modalRoom();
+  if (modal) {
+    ui.selectedId = modal.id;
+    return;
+  }
   const order = railOrder();
   if (!order.length) {
     ui.selectedId = null;
@@ -927,8 +934,8 @@ function questChipHtml(s, { link = false } = {}) {
     : `<span class="quest-chip ${tone}" title="${escapeHtml(title)}">${inner}</span>`;
 }
 
-/** `group` (a status-group key) makes the card draggable within that group. */
-function rcardHtml(s, current = false, group = '') {
+/** `group` (a status-group key) makes the card draggable within that group; `action` runs on a click. */
+function rcardHtml(s, current = false, group = '', action = 'selectRoom') {
   const st = roomState(s);
   const dragAttrs = group
     ? ` data-id="${escapeHtml(s.id)}" data-group="${escapeHtml(group)}" aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"`
@@ -944,7 +951,7 @@ function rcardHtml(s, current = false, group = '') {
     ? `${stage} · ${s.currentTool}`
     : stage;
   return `
-    <button class="rcard" ${act('selectRoom', s.id)} aria-current="${current}"${dragAttrs} title="${escapeHtml((s.cwd || '') + hint)}">
+    <button class="rcard" ${act(action, s.id)} aria-current="${current}"${dragAttrs}${action === 'openRoomModal' ? ' aria-haspopup="dialog"' : ''} title="${escapeHtml((s.cwd || '') + hint)}">
       <span class="avatar ${avatarCls}" role="img" aria-label="${escapeHtml(st.label)}">${icon(st.glyph, 20)}${s.pinned ? `<span class="pin-dot">${icon('pin', 11)}</span>` : ''}</span>
       <span class="rc-top"><span class="rc-name">${escapeHtml(s.room)}</span><time class="rc-time" datetime="${escapeHtml(s.updatedAt || '')}">${escapeHtml(time)}</time></span>
       <span class="rc-state"><span class="pill ${pillCls}">${escapeHtml(PILL_LABEL[st.key] || st.label)}</span>${stageDotsHtml(s)}${tool ? `<span class="rc-tool">${escapeHtml(tool)}</span>` : ''}</span>
@@ -1044,12 +1051,18 @@ function focusHeadHtml(s) {
   const connected = s.pid || s.paneId || s.wrapperConnected;
   return `
     <div class="title-row">
-      <h1 title="${escapeHtml(s.room)}">${escapeHtml(s.room)}</h1>
+      <h1 id="f-title" title="${escapeHtml(s.room)}">${escapeHtml(s.room)}</h1>
       <button class="icon-btn icon-btn-sm" ${act('openEdit', s.id)} aria-label="แก้ไขชื่อห้อง" title="แก้ไขชื่อห้อง หมวดหมู่ และเป้าหมาย">${icon('edit', 15)}</button>
       <div class="title-actions">
         <button class="btn btn-ghost btn-sm" ${act('openInVsCode', s.id, '', 1)} title="เปิดโฟลเดอร์ห้องนี้ใน VS Code">${icon('editor', 15)}VS Code</button>
         <button class="icon-btn" ${act('togglePin', s.id, !s.pinned)} aria-pressed="${Boolean(s.pinned)}" aria-label="${s.pinned ? 'เลิกปักหมุด' : 'ปักหมุด'}" title="${s.pinned ? 'เลิกปักหมุด' : 'ปักหมุดไว้บนสุด'}">${icon('pin', 16)}</button>
         <button class="icon-btn" ${act('openMore', s.id)} aria-label="คำสั่งเพิ่มเติม" title="คำสั่งเพิ่มเติม">${icon('more', 18)}</button>
+        ${
+          ui.modalId === s.id
+            ? `<button class="btn btn-ghost btn-sm" ${act('selectRoom', s.id)} aria-label="เปิดในหน้า Live" title="เปิดห้องนี้ในหน้า Live">${icon('rows', 15)}<span class="open-live-text">เปิดในหน้า Live</span></button>
+        <button class="icon-btn" ${act('closeRoomModal')} aria-label="ปิด" title="ปิด (Esc)">${icon('x', 18)}</button>`
+            : ''
+        }
       </div>
     </div>
     <div class="meta-row">
@@ -1773,8 +1786,8 @@ function renderStrip() {
 function renderPanel() {
   const panel = $('#panel');
   const s = selected();
-  // Usage is plan-wide, so its panel opens with or without a room.
-  if (!ui.panel || ui.view !== 'focus' || (!s && ui.panel !== 'usage')) {
+  // Usage is plan-wide, so its panel opens with or without a room. The room modal holds the panel too.
+  if (!ui.panel || (ui.view !== 'focus' && !ui.modalId) || (!s && ui.panel !== 'usage')) {
     panel.hidden = true;
     return;
   }
@@ -2107,6 +2120,97 @@ async function loadIdeDetail() {
   renderIde();
 }
 
+/* ---------- Room modal: rules (pure; test/room-modal.test.js runs this block in node) ---------- */
+/**
+ * The room the overview's modal shows, or null when the modal should close: the overview is no
+ * longer on screen, or the room is gone, archived into history, or hidden by the filters.
+ */
+function roomModalRoom(view, modalId, sessions, isShown) {
+  if (view !== 'grid' || !modalId) return null;
+  const s = (sessions || []).find((x) => x.id === modalId);
+  return s && s.lifecycle !== 'history' && isShown(s) ? s : null;
+}
+
+/**
+ * What Esc closes, the topmost layer first. A panel stays open while the person types; the room
+ * modal closes even then (the unsent text is kept as that room's draft).
+ */
+function escapeLayer({ dragging, viewer, popover, ide, expanded, panel, typing, roomModal }) {
+  if (dragging) return 'drag';
+  if (viewer) return 'viewer';
+  if (popover) return 'popover';
+  if (ide) return 'ide';
+  if (expanded) return 'expanded';
+  if (panel && !typing) return 'panel';
+  if (roomModal) return 'roomModal';
+  return null;
+}
+
+/* ---------- Room modal ---------- */
+// A card on the overview opens its room in a modal over it, so nothing switches pages. The modal
+// holds the Live page's own room view: #focus, #strip and #panel move into it while it is open and
+// back after, so every control of a room works there and no second copy of their ids exists.
+const roomModal = { el: null, scrim: null, home: [] };
+
+function modalRoom() {
+  return roomModalRoom(ui.view, ui.modalId, appState.sessions, matchesFilters);
+}
+
+/** Opens, keeps or closes the modal to match ui.modalId, and renders the room into it while open. */
+function renderRoomModal() {
+  const s = modalRoom();
+  if (!s) ui.modalId = null;
+  const inside = Boolean(roomModal.el) && $('#focus').parentElement === roomModal.el;
+  if (s && !inside) mountRoomModal();
+  else if (!s && inside) unmountRoomModal();
+  if (s) renderFocus();
+}
+
+/** A moved node forgets its scroll position: the room view is rebuilt where it lands. */
+function remountFocusOnMove() {
+  saveDraft();
+  mountedFocusId = null;
+}
+
+function mountRoomModal() {
+  if (!roomModal.el) {
+    const scrim = document.createElement('div');
+    scrim.className = 'scrim is-room';
+    scrim.setAttribute('data-act', 'closeRoomModal');
+    scrim.setAttribute('aria-hidden', 'true');
+    const el = document.createElement('div');
+    el.id = 'room-modal';
+    el.className = 'room-modal';
+    el.tabIndex = -1;
+    el.setAttribute('role', 'dialog');
+    el.setAttribute('aria-modal', 'true');
+    el.setAttribute('aria-labelledby', 'f-title');
+    document.body.append(scrim, el);
+    Object.assign(roomModal, { el, scrim });
+  }
+  remountFocusOnMove();
+  const parts = ['#focus', '#strip', '#panel'].map((sel) => $(sel));
+  roomModal.home = parts.map((node) => ({ node, parent: node.parentElement, next: node.nextSibling }));
+  roomModal.el.append(...parts);
+  roomModal.scrim.hidden = false;
+  roomModal.el.hidden = false;
+  // Everything behind the modal leaves the tab order and the screen reader's reach.
+  $('.shell').inert = true;
+}
+
+function unmountRoomModal() {
+  closePopover();
+  if (ui.expanded) Actions.toggleExpand();
+  remountFocusOnMove();
+  for (const { node, parent, next } of roomModal.home) {
+    parent.insertBefore(node, next && next.parentNode === parent ? next : null);
+  }
+  roomModal.home = [];
+  roomModal.scrim.hidden = true;
+  roomModal.el.hidden = true;
+  $('.shell').inert = false;
+}
+
 /* ---------- Overview ---------- */
 function renderOverview() {
   const el = $('#overview');
@@ -2157,7 +2261,7 @@ function renderOverview() {
       <section class="ov-lane" aria-label="${escapeHtml(name)}">
         <div class="ov-head">${icon('folder', 16)}<span class="ov-name">${escapeHtml(name)}</span><span class="count">${items.length}</span></div>
         <div class="ov-path mono" title="${escapeHtml(items[0].cwd || '')}">${escapeHtml(items[0].cwd || '')}</div>
-        <div class="ov-stack">${items.map((s) => rcardHtml(s)).join('')}</div>
+        <div class="ov-stack">${items.map((s) => rcardHtml(s, false, '', 'openRoomModal')).join('')}</div>
       </section>`
     )
     .join('');
@@ -2272,6 +2376,7 @@ function renderAll() {
   renderSidebar();
   renderHoldBanner();
   renderList();
+  renderRoomModal(); // first: the room view must stand where it is shown before it renders
   if (ui.view === 'grid') renderOverview();
   else if (ui.view === 'automation') renderAutomation();
   else if (ui.view === 'search') renderSearch();
@@ -2311,6 +2416,28 @@ function openVscodeUri(uri) {
 }
 
 const Actions = {
+  /** An overview card: the room opens in a modal over the overview, without switching pages. */
+  openRoomModal(id) {
+    if (!appState.sessions.some((x) => x.id === id)) return;
+    if (ide.open && ide.sessionId !== id) Actions.closeIde();
+    if (ui.modalId !== id) ui.panel = null; // a room's details open only when asked for
+    ui.modalId = id;
+    renderAll();
+    if (ui.modalId !== id) return; // not on the overview (archived or filtered out)
+    const ta = $('#cmd-input');
+    // A wide screen goes straight to the composer; on a phone its keyboard would cover the room.
+    if (ta && !ta.disabled && window.matchMedia('(min-width: 901px)').matches) ta.focus({ preventScroll: true });
+    else roomModal.el.focus({ preventScroll: true });
+  },
+  closeRoomModal() {
+    const id = ui.modalId;
+    if (!id) return;
+    ui.modalId = null;
+    renderAll();
+    // Back to the card that opened it.
+    const card = [...document.querySelectorAll('#overview .rcard')].find((b) => b.getAttribute('data-args') === JSON.stringify([id]));
+    if (card) card.focus();
+  },
   selectRoom(id) {
     ui.selectedId = id;
     if (ui.view !== 'focus') ui.view = 'focus';
@@ -3153,12 +3280,23 @@ document.addEventListener('keydown', (e) => {
   // An open dialog takes the keys (Esc closes just the dialog); nothing behind it reacts.
   if (document.querySelector('dialog[open]')) return;
   if (e.key === 'Escape') {
-    if (drag.active) return endDrag(false);
-    if (viewer.open) return Actions.closeViewer();
-    if (popoverKind) return closePopover({ restoreFocus: true });
-    if (ide.open) return Actions.closeIde();
-    if (ui.expanded) return Actions.toggleExpand();
-    if (ui.panel && !isTyping(e.target)) return Actions.togglePanel(ui.panel);
+    const layer = escapeLayer({
+      dragging: drag.active,
+      viewer: viewer.open,
+      popover: popoverKind,
+      ide: ide.open,
+      expanded: ui.expanded,
+      panel: ui.panel,
+      typing: isTyping(e.target),
+      roomModal: ui.modalId,
+    });
+    if (layer === 'drag') return endDrag(false);
+    if (layer === 'viewer') return Actions.closeViewer();
+    if (layer === 'popover') return closePopover({ restoreFocus: true });
+    if (layer === 'ide') return Actions.closeIde();
+    if (layer === 'expanded') return Actions.toggleExpand();
+    if (layer === 'panel') return Actions.togglePanel(ui.panel);
+    if (layer === 'roomModal') return Actions.closeRoomModal();
     return;
   }
   if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
@@ -3170,7 +3308,7 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   if (isTyping(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
-  if ((e.key === 'f' || e.key === 'F') && ui.view === 'focus' && selected() && !ide.open) {
+  if ((e.key === 'f' || e.key === 'F') && (ui.view === 'focus' || ui.modalId) && selected() && !ide.open) {
     e.preventDefault();
     Actions.toggleExpand();
     return;
@@ -3526,9 +3664,9 @@ function notifyActive() {
   return Boolean(ui.notify) && notifyPermission() === 'granted';
 }
 
-/** The room the person is looking at: open in focus view, in a visible and focused window. */
+/** The room the person is looking at: open in focus view or the overview's modal, in a visible and focused window. */
 function viewingRoomId() {
-  if (ui.view !== 'focus' || document.visibilityState !== 'visible' || !document.hasFocus()) return null;
+  if ((ui.view !== 'focus' && !ui.modalId) || document.visibilityState !== 'visible' || !document.hasFocus()) return null;
   return ui.selectedId;
 }
 
@@ -3618,6 +3756,8 @@ function openNotifiedRoom(id) {
     const box = $('#search-input');
     if (box) box.value = '';
   }
+  // On the overview a live room opens in its modal: the overview stays where it is.
+  if (ui.view === 'grid' && s.lifecycle !== 'history') return Actions.openRoomModal(id);
   Actions.selectRoom(id);
 }
 

@@ -1031,6 +1031,21 @@
     @keyframes scrim-in { from { opacity: 0; } }
     .viewer-body mark { background: var(--attn-soft); color: inherit; box-shadow: 0 0 0 2px var(--attn-soft); border-radius: 3px; }
     @keyframes ide-in { from { opacity: 0; transform: scale(0.985); } }
+    /* Room modal: a room opened from the overview, over it. It holds the Live page's own room view
+       (#focus, #strip and #panel are moved in while it is open). No backdrop-filter here: it would
+       hold the fixed focus mode and the phone's fixed strip and panel inside the sheet; the scrim
+       blurs instead. Below the IDE, the viewer and popovers, which open from inside it. */
+    .room-modal {
+      position: fixed; z-index: 40; inset: 24px max(24px, calc((100vw - 1320px) / 2));
+      display: grid; grid-template-columns: minmax(0, 1fr) var(--strip-w); grid-template-rows: minmax(0, 1fr); overflow: hidden;
+      border-radius: var(--r-xl); background: var(--glass-strong);
+      box-shadow: var(--shadow-shell), inset 0 0 0 1px var(--glass-edge); animation: ide-in 200ms var(--ease-out);
+    }
+    .room-modal[hidden] { display: none; }
+    .room-modal:focus { outline: none; }
+    .room-modal .focus { grid-row: 1; grid-column: 1; }
+    .room-modal .strip { grid-row: 1; grid-column: 2; }
+    .scrim.is-room { z-index: 39; }
     .ide-bar { display: flex; align-items: center; gap: 10px; padding: 0 14px 0 20px; min-width: 0; border-bottom: 1px solid var(--line); }
     .ide-crumb { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 13.5px; color: var(--text-3); }
     .ide-crumb b { color: var(--text); font-weight: 700; white-space: nowrap; }
@@ -1160,6 +1175,10 @@
       }
       .panel { position: fixed; top: auto; left: 10px; right: 10px; bottom: 76px; width: auto; height: 70vh; }
       .ide, .viewer { inset: 8px; }
+      /* The room modal fills the screen above the fixed strip; its own room view scrolls. */
+      .room-modal { inset: 8px 8px 76px; grid-template-columns: minmax(0, 1fr); }
+      .room-modal .focus-scroll { overflow-y: auto; }
+      .room-modal .open-live-text { display: none; }
       /* On a phone the page scrolls: the key row stays in the card instead of sticking. */
       .focus:not(.is-expanded) .focus-scroll .ask-keys { position: relative; bottom: auto; }
       .focus:not(.is-expanded) .focus-scroll .ask-keys::before { display: none; }

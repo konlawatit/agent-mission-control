@@ -446,12 +446,12 @@
     .rc-foot span { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
     .rc-foot .branch { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: 11px; }
     /* A room on a guild quest (public/guild.html): its step, in the status colours. */
-    .quest-chip { color: var(--work-ink); font-weight: 600; }
-    .quest-chip.is-done { color: var(--done-ink); }
-    .quest-chip.is-attn { color: var(--attn-ink); }
-    .quest-chip.is-off { color: var(--text-3); font-weight: 500; }
-    .rc-foot .quest-chip { overflow: hidden; }
-    .rc-foot .quest-chip .clip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .quest-chip, .card-chip { color: var(--work-ink); font-weight: 600; }
+    .quest-chip.is-done, .card-chip.is-done { color: var(--done-ink); }
+    .quest-chip.is-attn, .card-chip.is-attn { color: var(--attn-ink); }
+    .quest-chip.is-off, .card-chip.is-off { color: var(--text-3); font-weight: 500; }
+    .rc-foot .quest-chip, .rc-foot .card-chip { overflow: hidden; }
+    .rc-foot .quest-chip .clip, .rc-foot .card-chip .clip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     a.chip.quest-chip { text-decoration: none; }
     a.chip.quest-chip:hover { background: var(--soft-2); }
 
@@ -937,6 +937,109 @@
       .ar-prompt { grid-column: 1 / -1; }
     }
 
+    /* ---------- Gora desk: my Gora cards, worked step by step in a room ---------- */
+    .gora-view { display: none; grid-row: 2; min-width: 0; overflow-y: auto; padding: 24px 26px 30px; }
+    .work.is-gora { grid-template-columns: minmax(0, 1fr); }
+    .work.is-gora .list, .work.is-gora .focus, .work.is-gora .strip, .work.is-gora .panel, .work.is-gora .overview { display: none; }
+    .work.is-gora .gora-view { display: block; }
+    .gd .spin, .gd-row .spin { transform-origin: 12px 12px; animation: spin 1.1s linear infinite; }
+    .gd-body { display: grid; grid-template-columns: minmax(280px, 380px) minmax(0, 1fr); gap: 16px; align-items: start; }
+    .gd-body[hidden] { display: none; }
+    .gd-list { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+    .gd-search {
+      display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 12px; border-radius: var(--r);
+      background: var(--card-sel); color: var(--text-3); box-shadow: var(--shadow-card), inset 0 0 0 1px var(--glass-edge);
+    }
+    .gd-search:focus-within { box-shadow: var(--shadow-lift), inset 0 0 0 2px var(--ring); }
+    .gd-search input { flex: 1; min-width: 0; height: 100%; border: 0; outline: 0; background: transparent; color: var(--text); font: inherit; font-size: 13.5px; }
+    .gd-search input::placeholder { color: var(--text-3); }
+    .gd-filters { display: flex; align-items: center; gap: 8px; }
+    .gd-select { flex: 1; width: auto; min-width: 0; margin: 0; }
+    .gd-filters .chip[aria-pressed="true"] { background: var(--primary-soft); color: var(--primary-ink); font-weight: 650; }
+    .gd-rows { display: flex; flex-direction: column; gap: 8px; }
+    .gd-row {
+      display: flex; flex-direction: column; gap: 6px; width: 100%; padding: 11px 14px; border-radius: var(--r-lg); text-align: left;
+      background: var(--card); box-shadow: var(--shadow-card), inset 0 0 0 1px var(--glass-edge); transition: background-color 140ms, box-shadow 140ms;
+    }
+    .gd-row:hover { background: var(--card-sel); }
+    .gd-row[aria-current="true"] { background: var(--card-sel); box-shadow: var(--shadow-lift), inset 0 0 0 2px var(--primary); }
+    .gd-row-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+    .gd-key { font-family: var(--font-mono); font-size: 12px; font-weight: 700; color: var(--primary-ink); font-variant-ligatures: none; }
+    .gd-time { margin-left: auto; font-size: 11.5px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+    .gd-row-sum { font-size: 13.5px; font-weight: 600; line-height: 1.45; color: var(--text); overflow-wrap: anywhere; }
+    .gd-row-room { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; color: var(--text-2); }
+    .gd-row-room > svg { color: var(--text-3); }
+    .gd-room-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .gd-card {
+      position: sticky; top: 0; display: flex; flex-direction: column; gap: 18px; min-width: 0; max-height: calc(100dvh - 150px);
+      overflow-y: auto; padding: 18px 20px; border-radius: var(--r-xl); background: var(--card);
+      box-shadow: var(--shadow-card), inset 0 0 0 1px var(--glass-edge);
+    }
+    .gd-card > div:empty { display: none; }
+    .gd-empty { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 48px 16px; text-align: center; color: var(--text-3); font-size: 13px; line-height: 1.6; }
+    .gd-empty b { color: var(--text); font-size: 14px; }
+    .gd-back { display: none; align-self: flex-start; margin: -4px 0 0 -8px; }
+    .gd-head { display: flex; flex-direction: column; gap: 6px; }
+    .gd-head-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .gd-key-link { display: inline-flex; align-items: center; gap: 5px; font-family: var(--font-mono); font-size: 13px; font-weight: 700; color: var(--primary-ink); text-decoration: none; }
+    .gd-key-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+    .gd-title { font-size: 17px; font-weight: 750; line-height: 1.4; letter-spacing: -0.01em; overflow-wrap: anywhere; }
+    .gd-meta { font-size: 12px; color: var(--text-3); overflow-wrap: anywhere; }
+    .gd-section { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+    .gd-section[hidden] { display: none; }
+    .gd-label { font-size: 12.5px; font-weight: 700; color: var(--text-3); }
+    .gd-text {
+      max-height: 220px; overflow-y: auto; padding: 10px 12px; border-radius: var(--r); background: var(--soft);
+      font-size: 13px; line-height: 1.6; color: var(--text-2); white-space: pre-wrap; overflow-wrap: anywhere;
+    }
+    .gd-comment { display: flex; flex-direction: column; gap: 4px; }
+    .gd-comment .gd-text { max-height: 160px; }
+    .gd-c-head { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-3); }
+    .gd-c-head b { color: var(--text); font-weight: 650; }
+    .gd-more { align-self: flex-start; font-size: 12.5px; }
+    .gd-room { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 10px 12px; border-radius: var(--r); background: var(--soft); }
+    .gd-room-text { display: flex; flex: 1; flex-direction: column; min-width: 0; }
+    .gd-room-text b { font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .gd-room-text .mono { font-size: 11px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .gd-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .gd-pick-row { display: flex; align-items: center; gap: 8px; }
+    .gd-pick-row .pop-select { flex: 1; min-width: 0; margin: 0; }
+    .gd-input { flex: 1; min-width: 0; height: 34px; padding: 0 12px; border: 0; border-radius: var(--r-sm); background: var(--soft); color: var(--text); font: inherit; font-size: 13px; }
+    .gd-input.mono { font-family: var(--font-mono); font-size: 12.5px; }
+    .gd-input::placeholder, .gd-note::placeholder { color: var(--text-3); }
+    .gd-input:focus, .gd-note:focus { outline: 2px solid var(--ring); }
+    .gd-note { width: 100%; min-height: 72px; resize: vertical; padding: 10px 12px; border: 0; border-radius: var(--r); background: var(--soft); color: var(--text); font: inherit; font-size: 13px; line-height: 1.5; }
+    .gd-hint { font-size: 12px; line-height: 1.55; color: var(--text-3); }
+    .gd-err { font-size: 12.5px; line-height: 1.55; color: var(--hold-ink); overflow-wrap: anywhere; }
+    .gd-err[hidden] { display: none; }
+    .gd-step { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: var(--r-lg); background: var(--soft); }
+    .gd-step-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .gd-step-time { font-size: 11.5px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+    .gd-step-note { font-size: 12.5px; color: var(--text-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+    .gd-step-note::before { content: "ข้อความถึง Claude: "; color: var(--text-3); }
+    .gd-md .md-claude { box-shadow: none; overflow-wrap: anywhere; }
+    .gd-posted { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; color: var(--done-ink); }
+    .gd-setup { max-width: 640px; }
+    .gd-setup-text { font-size: 13.5px; line-height: 1.6; color: var(--text-2); }
+    .gd-setup-steps { margin: 0; padding-left: 20px; font-size: 13px; line-height: 1.8; color: var(--text-2); }
+    .gd-setup a { color: var(--primary-ink); }
+    #gora-post-dialog { width: min(720px, calc(100vw - 32px)); }
+    #gora-post-dialog textarea {
+      width: 100%; min-height: 200px; resize: vertical; padding: 10px 12px; border: 0; border-radius: var(--r); background: var(--soft);
+      color: var(--text); font-family: var(--font-mono); font-size: 12.5px; font-weight: 400; line-height: 1.55;
+    }
+    #gora-post-dialog textarea:focus { outline: 2px solid var(--ring); }
+    .gd-preview { max-height: 260px; overflow-y: auto; font-size: 13px; font-weight: 400; }
+    @media (max-width: 900px) {
+      .gora-view { padding: 18px 14px; }
+      .gd-body { grid-template-columns: minmax(0, 1fr); }
+      .gd-body.has-card .gd-list, .gd-body:not(.has-card) .gd-card { display: none; }
+      .gd-card { position: static; max-height: none; overflow: visible; padding: 16px 14px; }
+      .gd-back { display: inline-flex; }
+      .gd-pick-row { flex-wrap: wrap; }
+      .gd-pick-row .btn { flex: 1 0 auto; }
+    }
+
     /* ---------- Search across sessions (roadmap 2) ---------- */
     .work.is-search { grid-template-columns: minmax(0, 1fr); }
     .work.is-search .list, .work.is-search .focus, .work.is-search .strip, .work.is-search .panel, .work.is-search .overview { display: none; }
@@ -1268,6 +1371,7 @@
       <section class="focus" id="focus" aria-label="ห้องที่เลือก"></section>
       <section class="overview" id="overview" aria-label="ภาพรวมทุกห้อง"></section>
       <section class="auto-view" id="automation" aria-label="งานอัตโนมัติ"></section>
+      <section class="gora-view" id="gora" aria-label="การ์ด Gora"></section>
       <section class="gsearch" id="search-view" aria-label="ค้นหาบทสนทนา"></section>
       <nav class="strip" id="strip" aria-label="เปิดรายละเอียด"></nav>
       <div class="panel" id="panel" hidden></div>
@@ -1322,6 +1426,22 @@
       <div class="dialog-actions">
         <button class="btn" id="confirm-cancel" value="cancel" autofocus>ยกเลิก</button>
         <button class="btn btn-primary" id="confirm-ok" value="ok">ยืนยัน</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="gora-post-dialog" aria-labelledby="gora-post-title" aria-describedby="gora-post-desc">
+    <form method="dialog" id="gora-post-form">
+      <h2 id="gora-post-title">ส่งเป็น comment</h2>
+      <p id="gora-post-desc" class="confirm-text"></p>
+      <label class="form-field">ข้อความ (Markdown)
+        <textarea id="gora-post-body" rows="10" spellcheck="false"></textarea>
+      </label>
+      <div class="form-field"><span>ตัวอย่างบนการ์ด</span><div class="gd-md gd-preview" id="gora-post-preview"></div></div>
+      <p class="gd-err" id="gora-post-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button class="btn" value="cancel" formnovalidate>ยกเลิก</button>
+        <button class="btn btn-primary" value="ok" id="gora-post-ok">ส่ง comment</button>
       </div>
     </form>
   </dialog>

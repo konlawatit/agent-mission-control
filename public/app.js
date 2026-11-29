@@ -26,7 +26,7 @@ const ui = {
   selectedId: null,
   lifecycle: 'live', // 'live' | 'history'
   filter: 'all', // 'all' | 'attn' (sidebar "รอคุณ")
-  view: 'focus', // 'focus' | 'grid' | 'search' | 'automation'
+  view: 'focus', // 'focus' | 'grid' | 'search' | 'automation' | 'gora'
   theme: 'auto', // 'auto' | 'light' | 'dark'
   panel: null, // null | 'files' | 'agents' | 'history' | 'usage'
   search: '',
@@ -716,6 +716,7 @@ function ensureSelection() {
 
 function currentNav() {
   if (ui.view === 'automation') return 'automation';
+  if (ui.view === 'gora') return 'gora';
   if (ui.view === 'search') return 'search';
   if (ui.view === 'grid') return 'overview';
   if (ui.lifecycle === 'history') return 'history';
@@ -752,6 +753,7 @@ function renderSidebar() {
       item('history', 'clock', 'ประวัติ', `<span class="count">${hist}</span>`) +
       item('search', 'search', 'ค้นหา', '') +
       item('automation', 'bot', 'งานอัตโนมัติ', '') +
+      item('gora', 'ticket', 'การ์ด Gora', '') +
       item('guild', 'sword', 'โลกกิลด์', '')
   );
 
@@ -934,6 +936,18 @@ function questChipHtml(s, { link = false } = {}) {
     : `<span class="quest-chip ${tone}" title="${escapeHtml(title)}">${inner}</span>`;
 }
 
+/** The Gora card this room holds and its step; in the room header it opens the card. */
+function cardChipHtml(s, { link = false } = {}) {
+  const c = s.card;
+  if (!c || typeof c !== 'object' || !c.key) return '';
+  const tone = { answered: 'is-done', failed: 'is-attn', running: '' }[c.state] ?? 'is-off';
+  const title = `การ์ด Gora ${c.key}${c.summary ? `: ${c.summary}` : ''}`;
+  const inner = `${icon('ticket', link ? 14 : 12)}<span class="clip">${escapeHtml(goraCardChipText(c))}</span>`;
+  return link
+    ? `<button class="chip card-chip ${tone}" ${act('goraFromRoom', c.key)} title="${escapeHtml(`${title}\nเปิดในแท็บการ์ด Gora`)}">${inner}</button>`
+    : `<span class="card-chip ${tone}" title="${escapeHtml(title)}">${inner}</span>`;
+}
+
 /** `group` (a status-group key) makes the card draggable within that group; `action` runs on a click. */
 function rcardHtml(s, current = false, group = '', action = 'selectRoom') {
   const st = roomState(s);
@@ -960,6 +974,7 @@ function rcardHtml(s, current = false, group = '', action = 'selectRoom') {
         <span class="branch">${icon('branch', 12)}${escapeHtml(s.branch || '-')}</span>
         ${(s.subAgents || []).length ? `<span title="Sub-agents">${icon('agents', 12)}${(s.subAgents || []).length}</span>` : ''}
         ${questChipHtml(s)}
+        ${cardChipHtml(s)}
       </span>
     </button>`;
 }
@@ -1087,6 +1102,7 @@ function focusHeadHtml(s) {
       </button>
       ${ctxChipHtml(s)}
       ${questChipHtml(s, { link: true })}
+      ${cardChipHtml(s, { link: true })}
       ${
         s.lifecycle !== 'history' && !connected
           ? `<span class="chip" title="ยังไม่พบ terminal ของห้องนี้ คำสั่งจะเข้าคิวไว้ หรือเปิดโหมดพื้นหลัง">${icon('plug', 14)}ยังไม่เชื่อม terminal</span>`
@@ -2545,6 +2561,7 @@ function renderAll() {
   closeStalePopover();
   $('#work').classList.toggle('is-grid', ui.view === 'grid');
   $('#work').classList.toggle('is-auto', ui.view === 'automation');
+  $('#work').classList.toggle('is-gora', ui.view === 'gora');
   $('#work').classList.toggle('is-search', ui.view === 'search');
   renderSidebar();
   renderHoldBanner();
@@ -2552,6 +2569,7 @@ function renderAll() {
   renderRoomModal(); // first: the room view must stand where it is shown before it renders
   if (ui.view === 'grid') renderOverview();
   else if (ui.view === 'automation') renderAutomation();
+  else if (ui.view === 'gora') renderGora();
   else if (ui.view === 'search') renderSearch();
   else renderFocus();
   renderStrip();
@@ -2659,13 +2677,14 @@ const Actions = {
       window.location.href = '/guild';
       return;
     }
-    ui.view = key === 'overview' ? 'grid' : key === 'automation' ? 'automation' : 'focus';
+    ui.view = key === 'overview' ? 'grid' : key === 'automation' || key === 'gora' ? key : 'focus';
     ui.lifecycle = key === 'history' ? 'history' : 'live';
     ui.filter = key === 'attn' ? 'attn' : 'all';
-    if (key === 'overview' || key === 'automation') ui.panel = null;
+    if (key === 'overview' || key === 'automation' || key === 'gora') ui.panel = null;
     savePrefs();
     renderAll();
     if (key === 'automation' && !auto.loading) loadAutomation(); // refresh what was loaded before
+    if (key === 'gora') goraLoadStatus(); // and the cards (the server keeps them a minute)
   },
   cycleTheme() {
     ui.theme = ui.theme === 'auto' ? 'light' : ui.theme === 'light' ? 'dark' : 'auto';
@@ -3500,7 +3519,7 @@ document.addEventListener('keydown', (e) => {
   }
   if (e.key === '/') {
     e.preventDefault();
-    $(ui.view === 'search' ? '#gs-input' : '#search-input').focus();
+    $(ui.view === 'search' ? '#gs-input' : ui.view === 'gora' ? '#gd-search' : '#search-input').focus();
     return;
   }
   if (ide.open && (e.key === 'j' || e.key === 'k')) {
@@ -4244,6 +4263,712 @@ document.addEventListener('keydown', (e) => {
 });
 // Reopened on the search view (the view is a saved preference): show the index state.
 if (ui.view === 'search') setTimeout(refreshSearchStatus, 0);
+
+/* ---------- Gora desk: rules (pure; test/gora-desk-ui.test.js runs this block in node) ---------- */
+const GORA_STEPS = [
+  { kind: 'investigate', label: 'หา root cause', hint: 'ไล่หาต้นเหตุพร้อมหลักฐาน ไม่แก้โค้ด' },
+  { kind: 'plan', label: 'เสนอวิธีแก้', hint: 'เสนอทางแก้ ไฟล์ที่ต้องแก้ ความเสี่ยง และวิธีตรวจ ไม่แก้โค้ด' },
+  { kind: 'fix', label: 'เริ่มแก้ไข', hint: 'แก้บน branch ใหม่ รันเทส แล้วรายงาน ไม่ push' },
+];
+const GORA_STATE_LABEL = { running: 'กำลังทำ', answered: 'ตอบแล้ว', failed: 'ไม่สำเร็จ' };
+
+/** Card key -> the room that holds it, read from each room's `card` (a live room wins). */
+function goraHolders(sessions) {
+  const map = new Map();
+  for (const s of sessions || []) {
+    const key = s && s.card && s.card.key;
+    if (!key) continue;
+    const prev = map.get(key);
+    if (!prev || (prev.lifecycle === 'history' && s.lifecycle !== 'history')) map.set(key, s);
+  }
+  return map;
+}
+
+/** The cards the list shows: by project, "มีห้องรับผิดชอบ", and text in the key or summary. */
+function goraFilterCards(cards, { q = '', project = 'ALL', held = false } = {}, holders = new Map()) {
+  const query = String(q).trim().toLowerCase();
+  return (cards || []).filter((c) => {
+    if (project !== 'ALL' && c.projectKey !== project) return false;
+    if (held && !holders.has(c.key)) return false;
+    return !query || `${c.key} ${c.summary || ''}`.toLowerCase().includes(query);
+  });
+}
+
+/** Why a step cannot be sent now ('' when it can), the way the server would refuse it. */
+function goraStepBlock(room, run) {
+  if (!run || !run.sessionId || !room) return 'ยังไม่มีห้องรับผิดชอบการ์ดนี้ เลือกห้องหรือเปิดห้องใหม่ก่อน';
+  if (room.lifecycle === 'history') return 'ห้องของการ์ดนี้ปิดไปแล้ว กู้คืนห้องหรือเลือกห้องอื่น';
+  if (!(room.pid || room.paneId || room.wrapperConnected)) return 'ห้องนี้ยังไม่มี terminal รอให้ Claude ในแท็บพร้อมก่อน';
+  const mirrored = room.card && room.card.key === run.key ? room.card.state : null;
+  if (mirrored === 'running' || (run.steps || []).some((s) => s.state === 'running')) return 'Claude กำลังทำขั้นนี้อยู่ รอคำตอบก่อน';
+  if (room.status === 'working' || room.status === 'needs_input') return 'ห้องนี้กำลังทำงานหรือรอคำตอบอยู่ รอให้ว่างก่อน';
+  return '';
+}
+
+/** Posting a step a second time is said out loud. */
+function goraPostLabel(step) {
+  return step && step.comment ? 'ส่งอีกครั้ง' : 'ส่งเป็น comment';
+}
+
+/** A room's card in a few words, e.g. "VENIO-3 · หา root cause · กำลังทำ". */
+function goraCardChipText(card) {
+  if (!card || !card.key) return '';
+  return [card.key, card.stepLabel, card.state ? GORA_STATE_LABEL[card.state] || card.state : ''].filter(Boolean).join(' · ');
+}
+/* ---------- Gora desk ---------- */
+
+ICON_PATHS.ticket =
+  '<path d="M4 9V7a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v2a3 3 0 0 0 0 6v2a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-2a3 3 0 0 0 0-6z"/><path d="M14.5 5.5v2M14.5 11v2M14.5 16.5v2"/>';
+
+const gora = {
+  status: null, // { configured, me, webBase } once read
+  statusLoading: false,
+  statusError: false,
+  setupError: '',
+  list: null, // { cards, fetchedAt }
+  listLoading: false,
+  listError: null,
+  listSeq: 0,
+  q: '',
+  project: 'ALL',
+  held: false,
+  openKey: null,
+  detail: null, // { card, comments, run, folder } of the open card
+  detailLoading: false,
+  detailError: null,
+  detailSeq: 0,
+  detailSig: null, // what the live snapshot said about the open card when it was read
+  picking: false, // the room picker is open on a card that already has a room
+  roomPick: '',
+  busy: false,
+  posting: false,
+  post: null, // { key, stepId, again } while the post dialog is open
+  expanded: new Set(), // step ids whose full answer is shown
+  notes: new Map(), // card key -> unsent words for a step
+  folders: new Map(), // card key -> folder typed for a new room
+};
+
+const goraCardUrl = (key) => `/api/gora/cards/${encodeURIComponent(key)}`;
+
+async function goraLoadStatus() {
+  if (gora.statusLoading) return;
+  gora.statusLoading = true;
+  const r = await getJson('/api/gora/status');
+  gora.statusLoading = false;
+  gora.statusError = !(r && r.ok);
+  if (r && r.ok) gora.status = { configured: r.configured, me: r.me, webBase: r.webBase };
+  renderGora();
+  if (gora.status && gora.status.configured) {
+    goraLoadCards(false);
+    if (gora.openKey) goraLoadCard(gora.openKey);
+  }
+}
+
+async function goraLoadCards(refresh) {
+  const seq = ++gora.listSeq;
+  gora.listLoading = true;
+  renderGora();
+  const r = await getJson(`/api/gora/cards${refresh ? '?refresh=1' : ''}`);
+  if (seq !== gora.listSeq) return; // a newer load is on its way
+  gora.listLoading = false;
+  if (r && r.ok) Object.assign(gora, { list: r, listError: null });
+  else gora.listError = (r && r.error) || 'เชื่อมต่อเซิร์ฟเวอร์ไม่ได้';
+  renderGora();
+}
+
+async function goraLoadCard(key, refresh = false) {
+  const seq = ++gora.detailSeq;
+  gora.detailLoading = true;
+  renderGora();
+  const r = await getJson(`${goraCardUrl(key)}${refresh ? '?refresh=1' : ''}`);
+  if (seq !== gora.detailSeq || gora.openKey !== key) return;
+  gora.detailLoading = false;
+  if (r && r.ok) Object.assign(gora, { detail: r, detailError: null });
+  else gora.detailError = (r && r.error) || 'เชื่อมต่อเซิร์ฟเวอร์ไม่ได้';
+  gora.detailSig = goraSig(key);
+  renderGora();
+}
+
+/** What the live snapshot says about the open card's room; a change means its run moved on. */
+function goraSig(key) {
+  const holder = goraHolders(appState.sessions).get(key) || null;
+  const runRoomId = gora.detail && gora.detail.run ? gora.detail.run.sessionId : null;
+  const runRoom = runRoomId ? appState.sessions.find((s) => s.id === runRoomId) : null;
+  return JSON.stringify([holder && holder.id, holder && holder.card, runRoomId, runRoom ? runRoom.lifecycle : null]);
+}
+
+function goraRoomOf(run) {
+  return run && run.sessionId ? appState.sessions.find((s) => s.id === run.sessionId) || null : null;
+}
+
+function goraStepPill(label, state) {
+  const cls = { running: 's-work', answered: 's-done', failed: 's-hold' }[state] || '';
+  return `<span class="pill ${cls}">${state === 'running' ? icon('spinner', 12) : ''}${escapeHtml(label)}${state ? ` · ${escapeHtml(GORA_STATE_LABEL[state] || state)}` : ''}</span>`;
+}
+
+function goraCardPills(c) {
+  const status = c.statusCategoryKey === 'done' ? 's-done' : /progress|doing|review/i.test(c.statusCategoryKey || '') ? 's-work' : '';
+  const prio = /highest|critical|urgent|blocker|high/i.test(c.priorityKey || '') ? 's-hold' : '';
+  return [
+    c.typeName ? `<span class="pill">${escapeHtml(c.typeName)}</span>` : '',
+    c.statusName ? `<span class="pill ${status}">${escapeHtml(c.statusName)}</span>` : '',
+    c.priorityName ? `<span class="pill ${prio}">${escapeHtml(c.priorityName)}</span>` : '',
+  ].join('');
+}
+
+function goraRowHtml(c, room) {
+  const mirror = room && room.card;
+  const roomLine = room
+    ? `<span class="gd-row-room">${icon('terminal', 13)}<span class="gd-room-name">${escapeHtml(room.room)}</span>${
+        mirror && mirror.stepLabel ? goraStepPill(mirror.stepLabel, mirror.state) : ''
+      }${room.lifecycle === 'history' ? '<span class="pill">ห้องปิดแล้ว</span>' : ''}</span>`
+    : '';
+  const updated = c.updatedAt ? new Date(c.updatedAt).toLocaleString('th-TH') : '';
+  return `<button class="gd-row" ${act('goraOpen', c.key)} aria-current="${gora.openKey === c.key}">
+      <span class="gd-row-top"><span class="gd-key">${escapeHtml(c.key)}</span>${goraCardPills(c)}<time class="gd-time" datetime="${escapeHtml(c.updatedAt || '')}" title="อัปเดตล่าสุด ${escapeHtml(updated)}">${escapeHtml(relTime(c.updatedAt))}</time></span>
+      <span class="gd-row-sum">${escapeHtml(c.summary)}</span>
+      ${roomLine}
+    </button>`;
+}
+
+function goraCardsHtml() {
+  if (!gora.list) {
+    return gora.listError
+      ? `<div class="empty-list">โหลดการ์ดไม่สำเร็จ<br>${escapeHtml(gora.listError)}<br><button class="btn btn-sm" ${act('goraRefresh')}>ลองอีกครั้ง</button></div>`
+      : '<div class="empty-list">กำลังโหลดการ์ดจาก Gora…</div>';
+  }
+  if (!gora.list.cards.length) return '<div class="empty-list">ไม่มีการ์ดที่เปิดอยู่ซึ่ง assign ให้คุณ</div>';
+  const holders = goraHolders(appState.sessions);
+  const cards = goraFilterCards(gora.list.cards, gora, holders);
+  const failed = gora.listError ? `<p class="gd-err">โหลดใหม่ไม่สำเร็จ: ${escapeHtml(gora.listError)}</p>` : '';
+  if (!cards.length) return `${failed}<div class="empty-list">ไม่พบการ์ดที่ตรงกับตัวกรอง</div>`;
+  return failed + cards.map((c) => goraRowHtml(c, holders.get(c.key))).join('');
+}
+
+function goraSetupHtml() {
+  const web = (gora.status && gora.status.webBase) || 'https://gora.go5.li';
+  return `
+    <section class="auto-card gd-setup" aria-labelledby="gd-setup-title">
+      <div class="auto-head">${icon('ticket', 16)}<span id="gd-setup-title">เชื่อมกับ Gora</span></div>
+      <p class="gd-setup-text">แท็บนี้ดึงการ์ดที่ assign ให้คุณจาก Gora ให้ส่งต่อให้ห้อง Claude ทำทีละขั้น แล้วโพสต์คำตอบเป็น comment บนการ์ด เฉพาะเมื่อคุณกดยืนยันเท่านั้น</p>
+      <ol class="gd-setup-steps">
+        <li>เปิด <a href="${escapeHtml(web)}" target="_blank" rel="noopener noreferrer">Gora</a> แล้วสร้าง Personal access token</li>
+        <li>วาง token ด้านล่างแล้วกด "เชื่อมต่อ"</li>
+      </ol>
+      <div class="gd-pick-row">
+        <input id="gd-token" class="gd-input mono" type="password" placeholder="วาง token ที่นี่" autocomplete="off" spellcheck="false" aria-label="Gora personal access token" />
+        <button class="btn btn-primary" ${act('goraSaveToken')} ${gora.busy ? 'disabled' : ''}>${gora.busy ? 'กำลังตรวจ…' : 'เชื่อมต่อ'}</button>
+      </div>
+      ${gora.setupError ? `<p class="gd-err" role="alert">${escapeHtml(gora.setupError)}</p>` : ''}
+      <p class="gd-hint">token เก็บไว้ในเครื่องนี้เท่านั้น (gora.json ในโฟลเดอร์ข้อมูลของ Mission Control) และไม่ถูกส่งมาที่เบราว์เซอร์</p>
+    </section>`;
+}
+
+function goraToolsHtml() {
+  const st = gora.status;
+  if (!st || !st.configured) return '';
+  const updated = gora.list ? `อัปเดต ${autoTime(gora.list.fetchedAt)}` : '';
+  return `
+    <span class="pill s-done" title="token ของ ${escapeHtml(st.me ? st.me.name : '')}">${icon('check', 12)}เชื่อม Gora ในชื่อ ${escapeHtml(st.me ? st.me.name : '')}</span>
+    <span class="auto-updated">${escapeHtml(updated)}</span>
+    <button class="icon-btn icon-btn-sm" ${act('goraRefresh')} aria-label="โหลดการ์ดใหม่จาก Gora" title="โหลดการ์ดใหม่จาก Gora">${icon(gora.listLoading ? 'spinner' : 'refresh', 16)}</button>
+    <button class="btn btn-ghost btn-sm" ${act('goraSignOut')}>ออกจาก Gora</button>`;
+}
+
+function goraHeadHtml(d) {
+  const c = d.card;
+  const parent = c.parentKey ? `แม่: ${c.parentKey}${c.parentSummary ? ` ${c.parentSummary}` : ''}` : '';
+  const meta = [c.projectName || c.projectKey, c.sprintName, parent].filter(Boolean);
+  return `
+    <button class="btn btn-ghost btn-sm gd-back" ${act('goraBack')}>${icon('arrowUp', 14, 'style="transform:rotate(-90deg)"')}การ์ดทั้งหมด</button>
+    <div class="gd-head">
+      <div class="gd-head-top"><a class="gd-key-link" href="${escapeHtml(c.url)}" target="_blank" rel="noopener noreferrer" title="เปิดการ์ดใน Gora">${escapeHtml(c.key)}${icon('link', 13)}</a>${goraCardPills(c)}</div>
+      <h3 class="gd-title">${escapeHtml(c.summary)}</h3>
+      ${meta.length ? `<div class="gd-meta">${meta.map(escapeHtml).join(' · ')}</div>` : ''}
+    </div>
+    <div class="gd-section">
+      <div class="gd-label">รายละเอียด</div>
+      ${c.description ? `<div class="gd-text">${escapeHtml(c.description)}</div>` : '<p class="gd-hint">การ์ดนี้ไม่มีรายละเอียด</p>'}
+    </div>`;
+}
+
+function goraRoomHtml(d, run, room) {
+  const key = d.card.key;
+  const busyAttr = gora.busy ? 'disabled' : '';
+  if (room && !gora.picking) {
+    const st = roomState(room);
+    const running = (run.steps || []).some((s) => s.state === 'running');
+    return `
+      <div class="gd-section">
+        <div class="gd-label">ห้องที่รับผิดชอบ</div>
+        <div class="gd-room">
+          <span class="avatar ${st.key === 'idle' ? '' : `s-${st.key}`}" role="img" aria-label="${escapeHtml(st.label)}">${icon(st.glyph, 18)}</span>
+          <span class="gd-room-text"><b>${escapeHtml(room.room)}</b><span class="mono" title="${escapeHtml(room.cwd || '')}">${escapeHtml(room.cwd || '')}</span></span>
+          <span class="pill ${st.key === 'idle' || st.key === 'closed' ? '' : `s-${st.key}`}">${escapeHtml(st.label)}</span>
+        </div>
+        <div class="gd-actions">
+          <button class="btn btn-sm" ${act('goraOpenChat', room.id)}>${icon('text', 14)}เปิดแชทห้องนี้</button>
+          <button class="btn btn-ghost btn-sm" ${act('goraPick', true)} ${running ? 'disabled title="รอให้ขั้นที่กำลังทำจบก่อน"' : ''}>เปลี่ยนห้อง</button>
+        </div>
+      </div>`;
+  }
+  const live = appState.sessions
+    .filter((s) => s.lifecycle !== 'history')
+    .sort((a, b) => String(a.room || '').localeCompare(String(b.room || ''), 'th'));
+  const options = live
+    .map((s) => {
+      const holds = s.card && s.card.key && s.card.key !== key ? ` · ถือ ${s.card.key}` : '';
+      return `<option value="${escapeHtml(s.id)}">${escapeHtml(`${s.room}${s.project ? ` · ${s.project}` : ''}${holds}`)}</option>`;
+    })
+    .join('');
+  const lost = run && run.sessionId && !room ? '<p class="gd-hint">ห้องเดิมของการ์ดนี้ไม่อยู่แล้ว เลือกห้องใหม่</p>' : '';
+  return `
+    <div class="gd-section">
+      <div class="gd-label">ให้ห้องไหนทำการ์ดนี้</div>
+      ${lost}
+      <div class="gd-pick-row">
+        <select id="gd-room-pick" class="pop-select" data-change-act="goraPickRoom" aria-label="ห้องที่เปิดอยู่" ${live.length ? '' : 'disabled'}>
+          <option value="">${live.length ? 'เลือกห้องที่เปิดอยู่…' : 'ยังไม่มีห้องที่เปิดอยู่'}</option>${options}
+        </select>
+        <button class="btn btn-sm" ${act('goraBind', key)} ${busyAttr}>ใช้ห้องนี้</button>
+      </div>
+      <div class="gd-pick-row">
+        <input id="gd-folder" class="gd-input mono" type="text" placeholder="โฟลเดอร์โปรเจกต์ เช่น C:\\Repo\\venio" aria-label="โฟลเดอร์สำหรับห้องใหม่" spellcheck="false" autocomplete="off" />
+        <button class="btn btn-sm btn-primary" ${act('goraOpenRoom', key)} ${busyAttr}>${icon('plus', 14)}เปิดห้องใหม่</button>
+      </div>
+      <p class="gd-hint">ห้องใหม่จะเปิดแท็บ terminal ในโฟลเดอร์นี้แล้วรัน claude ให้ โฟลเดอร์จะถูกจำไว้สำหรับการ์ดในโปรเจกต์เดียวกัน</p>
+      ${gora.picking ? `<div><button class="btn btn-ghost btn-sm" ${act('goraPick', false)}>ยกเลิก</button></div>` : ''}
+    </div>`;
+}
+
+function goraStepHtml(key, s, room) {
+  const label = s.kind === 'ask' ? 'สั่งเอง' : (GORA_STEPS.find((x) => x.kind === s.kind) || { label: s.kind }).label;
+  const when = [`ส่ง ${autoTime(s.sentAt, true)}`, s.answeredAt ? `ตอบ ${autoTime(s.answeredAt, true)}` : ''].filter(Boolean).join(' · ');
+  const note = s.note ? `<p class="gd-step-note">${escapeHtml(s.note)}</p>` : '';
+  let body;
+  if (s.state === 'running') {
+    body = `<p class="gd-hint">Claude กำลังทำในห้อง ${escapeHtml(room ? room.room : '')} คำตอบจะขึ้นที่นี่เมื่อจบรอบ</p>`;
+  } else if (s.state === 'failed') {
+    body = `<p class="gd-err">${escapeHtml(s.error || 'ไม่สำเร็จ')}</p>`;
+  } else {
+    const expanded = gora.expanded.has(s.id);
+    const posted = s.comment
+      ? `<span class="gd-posted">${icon('check', 14)}ส่งเป็น comment แล้ว ${escapeHtml(autoTime(s.comment.postedAt, true))}</span>`
+      : '';
+    body = `
+      <div class="gd-label">ร่าง comment</div>
+      <div class="gd-md">${renderMarkdown(s.draft || '')}</div>
+      <div class="gd-actions">
+        <button class="btn btn-sm ${s.comment ? '' : 'btn-primary'}" ${act('goraOpenPost', key, s.id)}>${icon('send', 14)}${escapeHtml(goraPostLabel(s))}</button>
+        <button class="btn btn-ghost btn-sm" ${act('goraToggleAnswer', s.id)} aria-expanded="${expanded}">${expanded ? 'ซ่อนคำตอบเต็ม' : 'ดูคำตอบเต็มของ Claude'}</button>
+        ${posted}
+      </div>
+      ${expanded ? `<div class="gd-md gd-answer">${renderMarkdown(s.answer || '')}</div>` : ''}`;
+  }
+  return `<article class="gd-step"><div class="gd-step-head">${goraStepPill(label, s.state)}<span class="gd-step-time">${escapeHtml(when)}</span></div>${note}${body}</article>`;
+}
+
+function goraHistoryHtml(key, run, room) {
+  const steps = run && run.steps ? run.steps.slice().reverse() : [];
+  if (!steps.length) return '';
+  return `<div class="gd-section"><div class="gd-label">ขั้นที่สั่งไปแล้ว</div>${steps.map((s) => goraStepHtml(key, s, room)).join('')}</div>`;
+}
+
+function goraCommentsHtml(d) {
+  const list = d.comments || [];
+  const more =
+    d.card.commentCount > list.length
+      ? `<a class="md-link gd-more" href="${escapeHtml(d.card.url)}" target="_blank" rel="noopener noreferrer">ดูคอมเมนต์ทั้ง ${d.card.commentCount} รายการใน Gora</a>`
+      : '';
+  const items = list
+    .map(
+      (c) => `<div class="gd-comment">
+        <div class="gd-c-head"><b>${escapeHtml(c.authorName || 'ไม่ทราบชื่อ')}</b>${c.authorIsServiceAccount ? '<span class="pill">บอท</span>' : ''}<span>${escapeHtml(autoTime(c.createdAt, true))}</span></div>
+        <div class="gd-text">${escapeHtml(c.text || '')}</div>
+      </div>`
+    )
+    .join('');
+  return `<div class="gd-section"><div class="gd-label">คอมเมนต์ล่าสุด</div>${items || '<p class="gd-hint">ยังไม่มีคอมเมนต์</p>'}${more}</div>`;
+}
+
+function renderGoraCard(el) {
+  const key = gora.openKey;
+  const main = $('#gd-card-main', el);
+  const roomBox = $('#gd-room', el);
+  const steps = $('#gd-steps', el);
+  const history = $('#gd-history', el);
+  const comments = $('#gd-comments', el);
+  const d = key && gora.detail && gora.detail.card && gora.detail.card.key === key ? gora.detail : null;
+  if (!d) {
+    setHTML(
+      main,
+      !key
+        ? `<div class="gd-empty">${icon('ticket', 26)}<b>เลือกการ์ดจากรายการ</b><span>ส่งการ์ดให้ห้อง Claude ทำทีละขั้น อ่านคำตอบ แล้วโพสต์เป็น comment เมื่อพร้อม</span></div>`
+        : `<button class="btn btn-ghost btn-sm gd-back" ${act('goraBack')}>${icon('arrowUp', 14, 'style="transform:rotate(-90deg)"')}การ์ดทั้งหมด</button>${
+            gora.detailError
+              ? `<div class="gd-empty"><b>เปิดการ์ด ${escapeHtml(key)} ไม่สำเร็จ</b><span>${escapeHtml(gora.detailError)}</span><button class="btn btn-sm" ${act('goraOpen', key)}>ลองอีกครั้ง</button></div>`
+              : `<div class="gd-empty"><span>กำลังเปิดการ์ด ${escapeHtml(key)}…</span></div>`
+          }`
+    );
+    for (const box of [roomBox, history, comments]) setHTML(box, '');
+    steps.hidden = true;
+    return;
+  }
+  const run = d.run;
+  const room = goraRoomOf(run);
+  setHTML(main, goraHeadHtml(d));
+  setHTML(roomBox, goraRoomHtml(d, run, room));
+  // Inputs in the room picker keep what was typed or chosen when the picker is redrawn.
+  const folder = $('#gd-folder', el);
+  if (folder && !folder.value && document.activeElement !== folder) folder.value = gora.folders.get(key) ?? d.folder ?? '';
+  const pick = $('#gd-room-pick', el);
+  if (pick && gora.roomPick && pick.value !== gora.roomPick && [...pick.options].some((o) => o.value === gora.roomPick)) pick.value = gora.roomPick;
+
+  steps.hidden = false;
+  const note = $('#gd-note', el);
+  if (steps.__key !== key) {
+    steps.__key = key;
+    note.value = gora.notes.get(key) || '';
+  }
+  const block = goraStepBlock(room, run);
+  const off = block || gora.busy ? 'disabled' : '';
+  setHTML(
+    $('#gd-step-btns', el),
+    GORA_STEPS.map((s) => `<button class="btn btn-sm" ${act('goraStep', key, s.kind)} ${off} title="${escapeHtml(s.hint)}">${escapeHtml(s.label)}</button>`).join('') +
+      `<button class="btn btn-sm" ${act('goraStep', key, 'ask')} ${off} title="ส่งข้อความในช่องด้านล่างเป็นคำสั่งของคุณเอง">${icon('send', 14)}สั่งเอง</button>`
+  );
+  setHTML(
+    $('#gd-step-hint', el),
+    escapeHtml(gora.busy ? 'กำลังส่ง…' : block || 'ข้อความในช่องจะส่งไปพร้อมขั้นที่กด หรือพิมพ์คำสั่งของคุณเองแล้วกด "สั่งเอง"')
+  );
+  setHTML(history, goraHistoryHtml(key, run, room));
+  setHTML(comments, goraCommentsHtml(d));
+}
+
+function renderGora() {
+  const el = $('#gora');
+  if (!el || ui.view !== 'gora') return;
+  // Built once, so the search box and the step note keep focus while the rest updates.
+  if (!el.__built) {
+    el.innerHTML = `
+      <div class="gd">
+        <div class="ov-top">
+          <h2 class="ov-title">การ์ด Gora</h2>
+          <div class="auto-tools" id="gd-tools"></div>
+        </div>
+        <div id="gd-setup"></div>
+        <div class="gd-body" id="gd-body" hidden>
+          <section class="gd-list" aria-label="การ์ดของฉัน">
+            <label class="gd-search">${icon('search', 16)}<span class="sr-only">ค้นหาการ์ด</span>
+              <input id="gd-search" type="search" placeholder="ค้นหารหัสหรือชื่อการ์ด" autocomplete="off" spellcheck="false" maxlength="100" />
+            </label>
+            <div class="gd-filters">
+              <select id="gd-project" class="pop-select gd-select" data-change-act="goraSetProject" aria-label="โปรเจกต์"></select>
+              <span id="gd-held"></span>
+            </div>
+            <div class="gd-rows" id="gd-cards" aria-live="polite"></div>
+          </section>
+          <section class="gd-card" id="gd-card" aria-label="การ์ดที่เลือก">
+            <div class="gd-section" id="gd-card-main"></div>
+            <div id="gd-room"></div>
+            <div class="gd-section" id="gd-steps" hidden>
+              <div class="gd-label">สั่ง Claude</div>
+              <div class="gd-actions" id="gd-step-btns"></div>
+              <textarea id="gd-note" class="gd-note" rows="3" maxlength="2000" aria-label="ข้อความถึง Claude" placeholder="ข้อความเพิ่มเติม เช่น เน้นไฟล์ไหน หรือคำสั่งของคุณเอง"></textarea>
+              <p class="gd-hint" id="gd-step-hint"></p>
+            </div>
+            <div id="gd-history"></div>
+            <div id="gd-comments"></div>
+          </section>
+        </div>
+      </div>`;
+    el.__built = true;
+    $('#gd-search', el).value = gora.q;
+  }
+  if (!gora.status && !gora.statusLoading && !gora.statusError) goraLoadStatus();
+  const st = gora.status;
+  setHTML($('#gd-tools', el), goraToolsHtml());
+  setHTML(
+    $('#gd-setup', el),
+    st && !st.configured
+      ? goraSetupHtml()
+      : gora.statusError
+        ? `<div class="empty-list">อ่านสถานะ Gora ไม่ได้<br><button class="btn btn-sm" ${act('goraRetryStatus')}>ลองอีกครั้ง</button></div>`
+        : !st
+          ? '<div class="empty-list">กำลังโหลด…</div>'
+          : ''
+  );
+  const body = $('#gd-body', el);
+  body.hidden = !(st && st.configured);
+  if (body.hidden) return;
+  // The open card's room moved on (a step answered, a room closed): read its run again.
+  if (gora.openKey && gora.detail && !gora.detailLoading && goraSig(gora.openKey) !== gora.detailSig) goraLoadCard(gora.openKey);
+  body.classList.toggle('has-card', Boolean(gora.openKey));
+
+  const projects = new Map();
+  for (const c of (gora.list && gora.list.cards) || []) if (c.projectKey) projects.set(c.projectKey, c.projectName || c.projectKey);
+  setHTML(
+    $('#gd-project', el),
+    `<option value="ALL">ทุกโปรเจกต์</option>${[...projects]
+      .map(([k, name]) => `<option value="${escapeHtml(k)}" ${gora.project === k ? 'selected' : ''}>${escapeHtml(name)}</option>`)
+      .join('')}`
+  );
+  setHTML($('#gd-held', el), `<button class="chip" ${act('goraToggleHeld')} aria-pressed="${gora.held}">${icon('terminal', 14)}มีห้องรับผิดชอบ</button>`);
+  setHTML($('#gd-cards', el), goraCardsHtml());
+  renderGoraCard(el);
+}
+
+/** Room ids in the snapshot go stale between a POST and the next snapshot: use the answer's run now. */
+function goraTakeRun(key, run) {
+  if (run && gora.detail && gora.detail.card && gora.detail.card.key === key) gora.detail.run = run;
+}
+
+function goraStepById(stepId) {
+  const run = gora.detail && gora.detail.run;
+  return run ? run.steps.find((s) => s.id === stepId) || null : null;
+}
+
+function goraPostPreview() {
+  const html = renderMarkdown($('#gora-post-body').value);
+  $('#gora-post-preview').innerHTML = html || '<p class="gd-hint">ยังไม่มีข้อความ</p>';
+}
+
+function goraPostError(message) {
+  const el = $('#gora-post-error');
+  el.textContent = message || '';
+  el.hidden = !message;
+}
+
+/** The dialog's confirm button: the only way a comment reaches Gora. */
+async function goraConfirmPost() {
+  const p = gora.post;
+  if (!p || gora.posting) return;
+  const text = $('#gora-post-body').value;
+  if (!text.trim()) return goraPostError('ข้อความว่างอยู่ ใส่ข้อความก่อนส่ง');
+  const ok = $('#gora-post-ok');
+  gora.posting = true;
+  ok.disabled = true;
+  ok.textContent = 'กำลังส่ง…';
+  goraPostError('');
+  const r = await postJson(`${goraCardUrl(p.key)}/comment`, { stepId: p.stepId, body: text, again: p.again });
+  gora.posting = false;
+  ok.disabled = false;
+  ok.textContent = 'ส่ง comment';
+  if (!r.ok) return goraPostError(r.data.error || `ส่งไม่สำเร็จ (${r.status || 'เชื่อมต่อไม่ได้'})`);
+  goraTakeRun(p.key, r.data.run);
+  gora.post = null;
+  if ($('#gora-post-dialog').open) $('#gora-post-dialog').close('done');
+  toast(`ส่ง comment บน ${p.key} แล้ว`);
+  renderGora();
+}
+
+Object.assign(Actions, {
+  goraRetryStatus() {
+    gora.statusError = false;
+    goraLoadStatus();
+  },
+  goraOpen(key) {
+    gora.openKey = key;
+    gora.picking = false;
+    gora.roomPick = '';
+    if (!gora.detail || gora.detail.card.key !== key) gora.detail = null;
+    gora.detailError = null;
+    renderGora();
+    goraLoadCard(key);
+    // On a phone the card replaces the list: start reading it from the top.
+    if (window.matchMedia('(max-width: 900px)').matches) {
+      const view = $('#gora');
+      if (view) view.scrollIntoView({ block: 'start' });
+    }
+  },
+  goraBack() {
+    const key = gora.openKey;
+    gora.openKey = null;
+    gora.picking = false;
+    renderGora();
+    const row = [...document.querySelectorAll('#gd-cards .gd-row')].find((b) => b.getAttribute('data-args') === JSON.stringify([key]));
+    if (row) row.focus();
+  },
+  goraRefresh() {
+    gora.listError = null;
+    goraLoadCards(true);
+    if (gora.openKey) goraLoadCard(gora.openKey, true);
+  },
+  goraSetProject(value) {
+    gora.project = value || 'ALL';
+    renderGora();
+  },
+  goraToggleHeld() {
+    gora.held = !gora.held;
+    renderGora();
+  },
+  goraPickRoom(value) {
+    gora.roomPick = value || '';
+  },
+  goraPick(on) {
+    gora.picking = Boolean(on);
+    renderGora();
+  },
+  goraOpenChat(id) {
+    Actions.selectRoom(id);
+  },
+  /** The card chip in a room's header. */
+  goraFromRoom(key) {
+    Actions.navigate('gora');
+    Actions.goraOpen(key);
+  },
+  goraToggleAnswer(stepId) {
+    if (gora.expanded.has(stepId)) gora.expanded.delete(stepId);
+    else gora.expanded.add(stepId);
+    renderGora();
+  },
+  async goraSaveToken() {
+    const input = $('#gd-token');
+    const token = input ? input.value.trim() : '';
+    if (!token) {
+      gora.setupError = 'วาง token ก่อน';
+      return renderGora();
+    }
+    gora.busy = true;
+    gora.setupError = '';
+    renderGora();
+    const r = await postJson('/api/gora/config', { token });
+    gora.busy = false;
+    if (r.ok) {
+      gora.status = { configured: r.data.configured, me: r.data.me, webBase: r.data.webBase };
+      gora.list = null;
+      toast(`เชื่อม Gora แล้ว ในชื่อ ${r.data.me ? r.data.me.name : ''}`);
+      goraLoadCards(false);
+    } else {
+      gora.setupError = r.data.error || `เชื่อมต่อไม่สำเร็จ (${r.status || 'เชื่อมต่อเซิร์ฟเวอร์ไม่ได้'})`;
+    }
+    renderGora();
+  },
+  async goraSignOut() {
+    const yes = await confirmDialog({
+      title: 'ออกจาก Gora?',
+      body: 'token ที่บันทึกไว้จะถูกลบ ต้องวาง token ใหม่เพื่อใช้แท็บนี้อีกครั้ง ส่วนขั้นและคำตอบที่ทำไว้ยังอยู่',
+      confirmLabel: 'ออกจาก Gora',
+      danger: true,
+    });
+    if (!yes) return;
+    const r = await postJson('/api/gora/config', { token: '' });
+    if (!r.ok) return toast(r.data.error || 'ออกจาก Gora ไม่สำเร็จ', 'err');
+    Object.assign(gora, { status: { configured: false, me: null, webBase: r.data.webBase }, list: null, openKey: null, detail: null });
+    toast('ออกจาก Gora แล้ว');
+    renderGora();
+  },
+  async goraBind(key) {
+    const pick = $('#gd-room-pick');
+    const sessionId = (pick && pick.value) || '';
+    if (!sessionId) return toast('เลือกห้องก่อน', 'warn');
+    gora.busy = true;
+    renderGora();
+    const r = await postJson(`${goraCardUrl(key)}/room`, { sessionId });
+    gora.busy = false;
+    if (r.ok) {
+      goraTakeRun(key, r.data.run);
+      gora.picking = false;
+      gora.roomPick = '';
+      const room = appState.sessions.find((s) => s.id === sessionId);
+      toast(`ให้ห้อง ${room ? room.room : ''} รับการ์ด ${key} แล้ว`);
+    } else {
+      toast(r.data.error || `เลือกห้องไม่สำเร็จ (${r.status})`, 'err');
+    }
+    renderGora();
+  },
+  async goraOpenRoom(key) {
+    const input = $('#gd-folder');
+    const cwd = input ? input.value.trim() : '';
+    gora.busy = true;
+    renderGora();
+    const r = await postJson(`${goraCardUrl(key)}/open-room`, { cwd });
+    gora.busy = false;
+    if (r.ok) {
+      goraTakeRun(key, r.data.run);
+      gora.picking = false;
+      gora.folders.delete(key);
+      const launch = r.data.launchResult;
+      if (launch && launch.ok === false) toast(`เปิดห้องแล้ว แต่เปิด terminal ไม่สำเร็จ: ${cleanMsg(launch.message)}`, 'warn');
+      else toast('เปิดห้องใหม่แล้ว รอ Claude ในแท็บพร้อมแล้วกดขั้นแรกได้เลย');
+    } else {
+      toast(r.data.error || `เปิดห้องไม่สำเร็จ (${r.status})`, 'err');
+    }
+    renderGora();
+  },
+  async goraStep(key, kind) {
+    if (gora.busy) return;
+    const ta = $('#gd-note');
+    const note = ta ? ta.value : '';
+    if (kind === 'ask' && !note.trim()) {
+      toast('พิมพ์คำสั่งในช่องก่อน แล้วกด "สั่งเอง"', 'warn');
+      if (ta) ta.focus();
+      return;
+    }
+    gora.busy = true;
+    renderGora();
+    const r = await postJson(`${goraCardUrl(key)}/steps`, { kind, note });
+    gora.busy = false;
+    if (r.ok) {
+      goraTakeRun(key, r.data.run);
+      gora.notes.delete(key);
+      if (ta && gora.openKey === key) ta.value = '';
+      toast('ส่งให้ Claude แล้ว คำตอบจะขึ้นที่การ์ดนี้เมื่อจบรอบ');
+    } else {
+      toast(r.data.error || `ส่งไม่สำเร็จ (${r.status || 'เชื่อมต่อเซิร์ฟเวอร์ไม่ได้'})`, r.status === 423 ? 'warn' : 'err');
+      if (r.status === 502) goraLoadCard(key); // an undelivered prompt is recorded as a failed step
+    }
+    renderGora();
+  },
+  goraOpenPost(key, stepId) {
+    const step = goraStepById(stepId);
+    if (!step || step.state !== 'answered') return;
+    gora.post = { key, stepId, again: Boolean(step.comment) };
+    $('#gora-post-title').textContent = step.comment ? `ส่ง comment อีกครั้งบน ${key}` : `ส่งเป็น comment บน ${key}`;
+    $('#gora-post-desc').textContent = step.comment
+      ? `ขั้นนี้ส่งไปแล้วเมื่อ ${autoTime(step.comment.postedAt, true)} ถ้าส่งอีกจะเป็น comment ใหม่อีกอันบนการ์ด`
+      : 'ข้อความนี้จะขึ้นบนการ์ดใน Gora ทันทีที่กดส่ง แก้ไขได้ก่อนส่ง';
+    const body = $('#gora-post-body');
+    body.value = step.comment ? step.comment.body : step.draft || '';
+    goraPostPreview();
+    goraPostError('');
+    const ok = $('#gora-post-ok');
+    ok.disabled = false;
+    ok.textContent = 'ส่ง comment';
+    $('#gora-post-dialog').showModal();
+    body.focus();
+    body.setSelectionRange(0, 0);
+    body.scrollTop = 0;
+  },
+});
+
+$('#gora-post-form').addEventListener('submit', (e) => {
+  // Only the confirm button posts; ยกเลิก and Esc close the dialog as usual.
+  if (e.submitter && e.submitter.value === 'ok') {
+    e.preventDefault();
+    goraConfirmPost();
+  }
+});
+$('#gora-post-dialog').addEventListener('close', () => {
+  if (!gora.posting) gora.post = null;
+});
+
+document.addEventListener('input', (e) => {
+  const id = e.target.id;
+  if (id === 'gd-search') {
+    gora.q = e.target.value || '';
+    setHTML($('#gd-cards'), goraCardsHtml());
+  } else if (id === 'gd-note' && gora.openKey) {
+    gora.notes.set(gora.openKey, e.target.value);
+  } else if (id === 'gd-folder' && gora.openKey) {
+    gora.folders.set(gora.openKey, e.target.value);
+  } else if (id === 'gora-post-body') {
+    goraPostPreview();
+  }
+});
+document.addEventListener('keydown', (e) => {
+  if (e.target.id === 'gd-token' && e.key === 'Enter') Actions.goraSaveToken();
+});
 
 /* ---------- Data ---------- */
 function applySnapshot(snap) {

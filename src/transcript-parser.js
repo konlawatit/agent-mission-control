@@ -1180,6 +1180,7 @@ module.exports = {
   getWorkspaceChangedFiles,
   getWorkspaceFileDetail,
   getContextWindowTokens,
+  LOCAL_COMMANDS,
   findTranscriptsForCwd,
   findLatestTranscriptForCwd,
   findTranscriptById,

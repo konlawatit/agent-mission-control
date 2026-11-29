@@ -37,6 +37,7 @@ const {
 const { MAX_ATTACHMENT_BYTES, saveAttachment, pruneAttachments } = require('./attachments');
 const { AutomatedRuns, DEFAULT_WINDOW_HOURS, MAX_WINDOW_HOURS } = require('./automated-runs');
 const { SearchIndex } = require('./search-index');
+const { GROUPS: SLASH_GROUPS, cachedSlashCommands } = require('./slash-commands');
 const { QuestRunner, QuestError } = require('./quest-runner');
 const { classesForClient } = require('./guild-classes');
 
@@ -517,6 +518,13 @@ function createMissionControlServer(options = {}) {
           body
         );
         return sendJson(res, 200, result);
+      }
+
+      // 3a. The "/" menu: built-ins plus the commands and skills this room's project and machine add
+      if (req.method === 'GET' && pathname === '/api/slash-commands') {
+        const session = store.sessions.get(parsedUrl.searchParams.get('sessionId') || '');
+        if (!session) return sendJson(res, 404, { ok: false, error: 'Session not found' });
+        return sendJson(res, 200, { ok: true, groups: SLASH_GROUPS, commands: cachedSlashCommands(session.cwd) });
       }
 
       // 3b. Older messages of a room's own session, a page at a time (reading back past the preview)

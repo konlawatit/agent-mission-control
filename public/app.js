@@ -1507,6 +1507,44 @@ function syncOutput(s, force = false) {
   body.scrollTop = !saved || saved.stick ? body.scrollHeight : saved.top;
 }
 
+/* ---------- Slash menu: rules (pure) ---------- */
+// The box holds only "/" and the start of a command name (no space yet): the menu is for finding
+// a command, and goes away once the person is typing its arguments.
+const SLASH_QUERY_RE = /^\/([\w:.-]*)$/;
+const SLASH_MAX = 60;
+
+/**
+ * The commands the menu lists for what is typed, best first, or null when the text is not a
+ * command being looked for. A name that starts with the text beats a plugin command whose own
+ * name does ("/deploy" finds "acme:deploy"), then a name that contains it, then a description.
+ */
+function slashMatches(commands, text) {
+  const m = SLASH_QUERY_RE.exec(String(text || ''));
+  if (!m) return null;
+  const q = m[1].toLowerCase();
+  const ranked = [];
+  commands.forEach((c, i) => {
+    const name = c.name.toLowerCase();
+    const rank = !q || name.startsWith(q)
+      ? 0
+      : name.split(':').slice(1).some((part) => part.startsWith(q))
+      ? 1
+      : name.includes(q)
+      ? 2
+      : String(c.description || '').toLowerCase().includes(q)
+      ? 3
+      : -1;
+    if (rank >= 0) ranked.push({ c, rank, i });
+  });
+  ranked.sort((a, b) => a.rank - b.rank || a.i - b.i);
+  return ranked.slice(0, SLASH_MAX).map((r) => r.c);
+}
+
+/** Enter on the highlighted command: finish its name first; send once the box already says it. */
+function slashEnterAction(text, item) {
+  return String(text || '').trim() === `/${item.name}` ? 'send' : 'complete';
+}
+
 function renderComposer(s) {
   const el = $('#f-composer');
   el.innerHTML = `
@@ -1516,18 +1554,30 @@ function renderComposer(s) {
       <button class="attach-btn" id="attach-btn" ${act('pickFiles')} aria-label="แนบไฟล์หรือรูป" title="แนบไฟล์หรือรูป (วางภาพด้วย Ctrl+V หรือลากไฟล์มาวางได้)">${icon('paperclip', 19)}</button>
       <input type="file" id="attach-input" multiple hidden />
       <label class="sr-only" for="cmd-input">สั่งงานห้องนี้</label>
-      <textarea id="cmd-input" rows="1" placeholder="สั่งงานห้องนี้ (Enter ส่ง, Shift+Enter ขึ้นบรรทัดใหม่)"></textarea>
+      <div class="slash-menu" id="slash-menu" role="listbox" aria-label="คำสั่ง /" hidden></div>
+      <textarea id="cmd-input" rows="1" role="combobox" aria-autocomplete="list" aria-controls="slash-menu" aria-expanded="false" placeholder="สั่งงานห้องนี้ (พิมพ์ / เพื่อดูคำสั่ง, Enter ส่ง, Shift+Enter ขึ้นบรรทัดใหม่)"></textarea>
       <button class="send" id="send-btn" ${act('submitCommand')} aria-label="ส่ง" title="ส่ง (Enter)">${icon('send', 18)}</button>
     </div>
     <div class="composer-row" id="composer-row"></div>`;
   const ta = $('#cmd-input');
   ta.value = drafts.get(s.id) || '';
   autosize(ta);
+  slash.open = false;
   ta.addEventListener('input', () => {
     drafts.set(mountedFocusId, ta.value);
     autosize(ta);
+    updateSlash(ta);
+  });
+  ta.addEventListener('blur', closeSlash);
+  // mousedown, not click: the box keeps its focus (a blur would close the menu first).
+  $('#slash-menu').addEventListener('mousedown', (e) => {
+    const row = e.target.closest('.slash-item');
+    if (!row) return;
+    e.preventDefault();
+    applySlash(slash.items[Number(row.dataset.i)]);
   });
   ta.addEventListener('keydown', (e) => {
+    if (slashKey(e, ta)) return;
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       Actions.submitCommand();
@@ -1562,6 +1612,114 @@ function renderComposer(s) {
     addAttachments(mountedFocusId, [...e.dataTransfer.files]);
   });
   renderAttachTray(s.id);
+}
+
+/* ---------- Slash menu ---------- */
+// Typing "/" in the composer lists the room's commands, coloured by group (see src/slash-commands.js).
+const slash = { open: false, items: [], index: 0, groups: {} };
+const slashCache = new Map(); // room id -> { at, commands }
+const SLASH_TTL_MS = 30000;
+
+function loadSlashCommands(sessionId) {
+  const hit = slashCache.get(sessionId);
+  if (hit && Date.now() - hit.at < SLASH_TTL_MS) return Promise.resolve(hit.commands);
+  return getJson(`/api/slash-commands?sessionId=${encodeURIComponent(sessionId)}`).then((r) => {
+    if (!r || !r.ok) return null;
+    slash.groups = r.groups || {};
+    slashCache.set(sessionId, { at: Date.now(), commands: r.commands });
+    return r.commands;
+  });
+}
+
+function closeSlash() {
+  slash.open = false;
+  const menu = $('#slash-menu');
+  if (menu) {
+    menu.hidden = true;
+    menu.innerHTML = '';
+  }
+  const ta = $('#cmd-input');
+  if (ta) {
+    ta.setAttribute('aria-expanded', 'false');
+    ta.removeAttribute('aria-activedescendant');
+  }
+}
+
+async function updateSlash(ta) {
+  const roomId = mountedFocusId;
+  if (ta.disabled || !SLASH_QUERY_RE.test(ta.value)) return closeSlash();
+  const commands = await loadSlashCommands(roomId);
+  // The room or the text changed while the list was loading.
+  if (!commands || mountedFocusId !== roomId || $('#cmd-input') !== ta) return;
+  const items = slashMatches(commands, ta.value);
+  if (!items || !items.length) return closeSlash();
+  slash.items = items;
+  slash.index = 0;
+  slash.open = true;
+  const typed = ta.value.slice(1);
+  const menu = $('#slash-menu');
+  menu.innerHTML = items
+    .map((c, i) => {
+      const hit = typed && c.name.toLowerCase().startsWith(typed.toLowerCase()) ? typed.length : 0;
+      const name = `/<b>${escapeHtml(c.name.slice(0, hit))}</b>${escapeHtml(c.name.slice(hit))}`;
+      const tag = (slash.groups[c.group] && slash.groups[c.group].label) || c.group;
+      return `<button type="button" class="slash-item sg-${escapeHtml(c.group)}" role="option" id="slash-opt-${i}" data-i="${i}" aria-selected="false" tabindex="-1">
+        <span class="slash-name">${name}</span>
+        <span class="slash-desc">${escapeHtml(c.description || '')}</span>
+        <span class="slash-tag">${escapeHtml(tag)}</span>
+      </button>`;
+    })
+    .join('');
+  menu.hidden = false;
+  menu.scrollTop = 0;
+  ta.setAttribute('aria-expanded', 'true');
+  highlightSlash(0);
+}
+
+function highlightSlash(index) {
+  const menu = $('#slash-menu');
+  const ta = $('#cmd-input');
+  if (!menu || !slash.items.length) return;
+  slash.index = (index + slash.items.length) % slash.items.length;
+  menu.querySelectorAll('.slash-item').forEach((el, i) => el.setAttribute('aria-selected', String(i === slash.index)));
+  const cur = $(`#slash-opt-${slash.index}`);
+  if (cur) cur.scrollIntoView({ block: 'nearest' });
+  if (ta) ta.setAttribute('aria-activedescendant', `slash-opt-${slash.index}`);
+}
+
+function applySlash(item) {
+  const ta = $('#cmd-input');
+  if (!ta || !item) return;
+  ta.value = `/${item.name} `;
+  drafts.set(mountedFocusId, ta.value);
+  autosize(ta);
+  closeSlash();
+  ta.focus();
+  ta.setSelectionRange(ta.value.length, ta.value.length);
+}
+
+/** Keys while the menu is open. Returns true when it took the key. */
+function slashKey(e, ta) {
+  if (!slash.open) return false;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    highlightSlash(slash.index + (e.key === 'ArrowDown' ? 1 : -1));
+    return true;
+  }
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopPropagation(); // closes the menu, not the expanded room behind it
+    closeSlash();
+    return true;
+  }
+  const item = slash.items[slash.index];
+  const plainEnter = e.key === 'Enter' && !e.shiftKey && !e.isComposing;
+  if (item && ((e.key === 'Tab' && !e.shiftKey) || (plainEnter && slashEnterAction(ta.value, item) === 'complete'))) {
+    e.preventDefault();
+    applySlash(item);
+    return true;
+  }
+  return false;
 }
 
 /* ---------- Composer attachments ---------- */
@@ -1696,7 +1854,7 @@ function updateComposerState(s) {
       ? 'พักรอ usage reset อยู่ พิมพ์เก็บไว้ได้ จะส่งได้หลัง reset หรือกด "ทำต่อเลย"'
       : closed
       ? 'ห้องนี้ปิดแล้ว กด "เปิดต่อ" หรือเปิดโหมดพื้นหลังเพื่อสั่งงาน'
-      : 'สั่งงานห้องนี้ (Enter ส่ง, Shift+Enter ขึ้นบรรทัดใหม่)';
+      : 'สั่งงานห้องนี้ (พิมพ์ / เพื่อดูคำสั่ง, Enter ส่ง, Shift+Enter ขึ้นบรรทัดใหม่)';
   }
   const attachBtn = $('#attach-btn');
   if (attachBtn) attachBtn.disabled = closed;
@@ -2683,6 +2841,7 @@ const Actions = {
       return toast(`มี ${failed.length} ไฟล์ที่อัปโหลดไม่สำเร็จ เอาออกแล้วลองแนบใหม่`, 'err');
     }
     const text = ta.value.trim();
+    closeSlash();
     await guardedSend(s, messageWithAttachments(text, list.filter((a) => a.status === 'ready')), () => {
       const box = $('#cmd-input');
       if (box && mountedFocusId === s.id) {

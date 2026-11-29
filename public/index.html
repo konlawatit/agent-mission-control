@@ -705,6 +705,36 @@
     }
     .composer-box textarea::placeholder { color: var(--text-3); }
     .composer-box { padding-left: 7px; }
+    /* The "/" menu over the composer. Each group has one hue, from the theme's own tokens. */
+    .composer-box { position: relative; }
+    .slash-menu {
+      position: absolute; left: 0; right: 0; bottom: calc(100% + 10px); z-index: 30; max-height: min(320px, 46vh); overflow-y: auto;
+      padding: 6px; border-radius: 18px; background: var(--card-sel); box-shadow: var(--shadow-lift), inset 0 0 0 1px var(--line);
+    }
+    .slash-menu[hidden] { display: none; }
+    .slash-item {
+      --c: var(--text-3); --c-ink: var(--text-2);
+      display: grid; grid-template-columns: minmax(120px, 210px) 1fr auto; align-items: center; gap: 12px; width: 100%;
+      padding: 7px 12px; border-radius: 12px; text-align: left; font-size: 13px; color: var(--text-2);
+      box-shadow: inset 3px 0 0 transparent;
+    }
+    .slash-item[aria-selected="true"] { background: color-mix(in oklch, var(--c) 14%, transparent); box-shadow: inset 3px 0 0 var(--c); }
+    .slash-name { font-family: var(--font-mono); font-weight: 600; color: var(--c-ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .slash-name b { font-weight: 800; }
+    .slash-desc { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); }
+    .slash-tag {
+      font-size: 11px; font-weight: 650; padding: 2px 9px; border-radius: 999px; white-space: nowrap;
+      color: var(--c-ink); background: color-mix(in oklch, var(--c) 14%, transparent);
+    }
+    .sg-session { --c: var(--work); --c-ink: var(--work-ink); }
+    .sg-settings { --c: var(--primary); --c-ink: var(--primary-ink); }
+    .sg-info { --c: var(--done); --c-ink: var(--done-ink); }
+    .sg-prompt { --c: var(--attn); --c-ink: var(--attn-ink); }
+    .sg-custom { --c: var(--hold); --c-ink: var(--hold-ink); }
+    @media (max-width: 640px) {
+      .slash-item { grid-template-columns: 1fr auto; }
+      .slash-desc { display: none; }
+    }
     .attach-btn {
       display: grid; place-items: center; width: 40px; height: 40px; border-radius: 50%; flex-shrink: 0;
       color: var(--text-2); transition: background-color 140ms, color 140ms;

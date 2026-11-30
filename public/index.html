@@ -676,6 +676,14 @@
     .md-inline-code { font-family: var(--font-mono); font-size: 0.86em; padding: 1px 6px; border-radius: 6px; background: var(--soft-2); color: var(--text); }
     .md-bold { color: var(--text); font-weight: 700; }
     .md-link { color: var(--primary-ink); text-underline-offset: 3px; }
+    /* A path to a file on this machine: click it and VS Code opens there. It reads as part of
+       the sentence until it is hovered, so a chat full of paths does not turn into a button bar. */
+    .md-path { font: inherit; color: var(--primary-ink); background: none; border: 0; padding: 0;
+      margin: 0; cursor: pointer; text-align: left; text-decoration: underline dotted;
+      text-underline-offset: 3px; border-radius: 4px; }
+    .md-path:hover, .md-path:focus-visible { text-decoration: underline solid; background: var(--soft-2); }
+    .md-path .md-inline-code { color: var(--primary-ink); cursor: pointer; }
+    .md-user-turn .md-path { color: inherit; }
     .md-quote { padding: 6px 12px; background: var(--soft); border-radius: var(--r-sm); margin: 6px 0; }
     .md-hr { border: 0; border-top: 1px solid var(--line); margin: 10px 0; }
     .md-code-block { margin: 8px 0; border-radius: var(--r); background: var(--code-bg); overflow: hidden; box-shadow: inset 0 0 0 1px var(--line); }

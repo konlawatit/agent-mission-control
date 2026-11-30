@@ -322,24 +322,137 @@ function stageDotsHtml(s) {
   }).join('')}</span>`;
 }
 
+/* ---------- File paths in chat: rules (pure; test/chat-file-links.test.js runs this block in node) ---------- */
+/**
+ * Claude says where things are: "C:\...\shots\1-board.png", "src/server.js:946",
+ * "public/app.js:4120:7". Those are the lines a reader wants to click, so they become buttons
+ * that open the file in VS Code (src/open-path.js decides whether the path may open at all).
+ *
+ * The rules below would rather miss a path than eat a sentence. A name needs a folder separator
+ * or a drive letter, so "Next.js" stays a word; an extension starts with a letter, so "1.2.3"
+ * stays a version; a stray colon, a space, an address like "example.com/a.js", and anything a
+ * URL or a code fence already claimed are all left alone.
+ */
+
+// What a path may hold in running text. "&<>\"'" are HTML entities by the time this runs, and
+// ?*|;,=(){}[] end a path in prose far more often than they belong to one.
+const PATH_TOKEN_RE = /[^\s&<>"'`?*|;,=()[\]{}]+/g;
+// Entities and the \u0000N\u0000 slots holding finished HTML are walls: no path spans one.
+const PATH_SKIP_RE = /&(?:[a-z]+|#\d+|#x[0-9a-f]+);|\u0000\d+\u0000/gi;
+const LINE_SUFFIX_RE = /:(\d{1,7})(?::(\d{1,7}))?$/;
+const HASH_LINE_RE = /#L(\d{1,7})(?:-L?\d{1,7})?$/i;
+const WIN_ABS_RE = /^[A-Za-z]:[\\/]/;
+const URL_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
+const FILE_EXT_RE = /\.[A-Za-z][A-Za-z0-9_+-]{0,9}$/;
+// "example.com/a.js" and "cdn.jsdelivr.net/npm/x.js" are addresses, not files on this machine.
+const HOSTISH_RE = /^[A-Za-z0-9][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+)+$/;
+const PATH_MAX = 400;
+
+/** Whether `p` reads as a path to a file. `lined` means a ":946" or "#L946" followed it. */
+function isFilePath(p, lined) {
+  if (!p || p.length > PATH_MAX) return false;
+  if (/[&<>"'`\u0000\n\r\t]/.test(p)) return false; // an entity, a held slot: never a file name
+  if (URL_SCHEME_RE.test(p)) return false;
+  if (/^[\\/]{2}/.test(p)) return false; // UNC and device paths never open
+  const win = WIN_ABS_RE.test(p);
+  if (!win && p.includes(':')) return false; // a lone colon is punctuation
+  if (!win && /\s/.test(p)) return false; // "git diff -- src/a.js" is a command, not a path
+  const segs = p.split(/[\\/]/);
+  if (!win && segs.length < 2 && !lined) return false; // "app.js" alone is a word as often as a file
+  const base = segs[segs.length - 1];
+  if (!base || !FILE_EXT_RE.test(base)) return false;
+  return win || p.startsWith('/') || segs.length < 2 || !HOSTISH_RE.test(segs[0]);
+}
+
+/**
+ * The file a chunk of text names, or null. `head` and `tail` are the prose punctuation trimmed
+ * off it, and `text` is what stays clickable, so head + text + tail is the original again.
+ */
+function parseFileRef(token) {
+  const raw = token == null ? '' : String(token);
+  if (!raw || raw.length > PATH_MAX) return null;
+  const head = (/^\.{3,}/.exec(raw) || [''])[0]; // "...src/a.js": an ellipsis, then a path
+  const body = raw.slice(head.length).replace(/[.:!?]+$/, '');
+  const tail = raw.slice(head.length + body.length);
+  if (!body) return null;
+  const tries = [];
+  const hash = HASH_LINE_RE.exec(body);
+  if (hash) tries.push({ path: body.slice(0, hash.index), line: Number(hash[1]), col: 0 });
+  const colon = LINE_SUFFIX_RE.exec(body);
+  if (colon) tries.push({ path: body.slice(0, colon.index), line: Number(colon[1]), col: Number(colon[2] || 0) });
+  tries.push({ path: body, line: 0, col: 0 });
+  for (const t of tries) {
+    if (isFilePath(t.path, t.line > 0)) return { head, text: body, tail, path: t.path, line: t.line, col: t.col };
+  }
+  return null;
+}
+
+/** The same, but only where the dashboard could actually open it. */
+function fileRefFor(token, ctx) {
+  if (!ctx) return null; // no room context: this text is a summary or a card, not a room's chat
+  const ref = parseFileRef(token);
+  if (!ref) return null;
+  const absolute = WIN_ABS_RE.test(ref.path) || ref.path.startsWith('/');
+  // A relative path means nothing without the folder it is relative to.
+  return absolute || ctx.sessionId ? ref : null;
+}
+
+function fileRefButton(ref, ctx, inner) {
+  const where = ref.line ? `${ref.path}:${ref.line}` : ref.path;
+  return `<button type="button" class="md-path" ${act('openInVsCode', ctx.sessionId || null, ref.path, ref.line || 1, ref.col || 1)} title="เปิด ${escapeHtml(where)} ใน VS Code">${inner}</button>`;
+}
+
+function linkPlainChunk(chunk, ctx) {
+  if (!chunk) return chunk;
+  return chunk.replace(PATH_TOKEN_RE, (token) => {
+    const ref = fileRefFor(token, ctx);
+    return ref ? ref.head + fileRefButton(ref, ctx, ref.text) + ref.tail : token;
+  });
+}
+
+/** Turns every path in already-escaped text into a button, stepping over entities and slots. */
+function linkFilePaths(escaped, ctx) {
+  if (!ctx) return escaped;
+  let out = '';
+  let last = 0;
+  let m;
+  PATH_SKIP_RE.lastIndex = 0;
+  while ((m = PATH_SKIP_RE.exec(escaped))) {
+    out += linkPlainChunk(escaped.slice(last, m.index), ctx) + m[0];
+    last = m.index + m[0].length;
+  }
+  return out + linkPlainChunk(escaped.slice(last), ctx);
+}
+
 /* ---------- Markdown (escape first, then format) ---------- */
-function formatInline(escaped) {
-  const codes = [];
+function formatInline(escaped, ctx = null) {
+  const held = [];
+  const hold = (html) => {
+    held.push(html);
+    return `\u0000${held.length - 1}\u0000`;
+  };
   let out = escaped.replace(/`([^`]+)`/g, (_, c) => {
-    codes.push(`<code class="md-inline-code">${c}</code>`);
-    return `\u0000${codes.length - 1}\u0000`;
+    const code = `<code class="md-inline-code">${c}</code>`;
+    // A whole code span that is nothing but a path is how Claude writes most of them, and the
+    // only place a name with a space in it can be told apart from a sentence.
+    const ref = fileRefFor(String(c).trim(), ctx);
+    return hold(ref && !ref.head && !ref.tail ? fileRefButton(ref, ctx, code) : code);
   });
   out = out.replace(/\*\*\*([^*]+)\*\*\*/g, '<strong class="md-bold"><em>$1</em></strong>');
   out = out.replace(/\*\*([^*]+)\*\*/g, '<strong class="md-bold">$1</strong>');
-  out = out.replace(
-    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
-    '<a class="md-link" href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
+  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) =>
+    hold(`<a class="md-link" href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`)
   );
-  out = out.replace(
-    /(^|[\s(])(https?:\/\/[^\s)<]+)/g,
-    '$1<a class="md-link" href="$2" target="_blank" rel="noopener noreferrer">$2</a>'
+  out = out.replace(/(^|[\s(])(https?:\/\/[^\s)<]+)/g, (_, before, url) =>
+    before + hold(`<a class="md-link" href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`)
   );
-  return out.replace(/\u0000(\d+)\u0000/g, (_, i) => codes[Number(i)] || '');
+  // [server.js](src/server.js#L10): a link to this machine, not to the web.
+  out = out.replace(/\[([^\]]+)\]\(([^\s)]+)\)/g, (whole, label, target) => {
+    const ref = fileRefFor(target, ctx);
+    return ref && !ref.head && !ref.tail ? hold(fileRefButton(ref, ctx, label)) : whole;
+  });
+  out = linkFilePaths(out, ctx);
+  return out.replace(/\u0000(\d+)\u0000/g, (_, i) => held[Number(i)] || '');
 }
 
 const USER_MARK = '🧑 คุณ:';
@@ -360,7 +473,7 @@ function attachmentName(p) {
  * One turn the person typed, as a single bubble: every line of it (line breaks and pasted code
  * kept), and the "ไฟล์แนบ (N):" list the composer appends shown as file chips inside the bubble.
  */
-function userTurnHtml(lines, queued) {
+function userTurnHtml(lines, queued, ctx) {
   let body = lines;
   let files = [];
   const head = lines.findIndex((l) => /^ไฟล์แนบ \(\d+\):$/.test(l.trim()));
@@ -392,7 +505,7 @@ function userTurnHtml(lines, queued) {
     }
     if (code) code.push(line);
     else if (!t) flushPara();
-    else para.push(formatInline(escapeHtml(t)));
+    else para.push(formatInline(escapeHtml(t), ctx));
   }
   if (code) parts.push(`<pre class="md-user-code"><code>${escapeHtml(code.join('\n'))}</code></pre>`);
   flushPara();
@@ -407,7 +520,7 @@ function userTurnHtml(lines, queued) {
   return `<div class="md-user-turn${queued ? ' is-queued' : ''}">${parts.join('')}${note}</div>`;
 }
 
-function renderMarkdown(raw) {
+function renderMarkdown(raw, ctx = null) {
   if (!raw) return '';
   const lines = String(raw).replace(/\r\n/g, '\n').split('\n');
   // Claude replies (and any text before the first marker) become cards; user turns become bubbles.
@@ -424,7 +537,7 @@ function renderMarkdown(raw) {
   // A user turn runs until the next entry: all of its lines belong in the bubble.
   let user = null;
   const flushUser = () => {
-    if (user) top.push(userTurnHtml(user.lines, user.queued));
+    if (user) top.push(userTurnHtml(user.lines, user.queued, ctx));
     user = null;
   };
   let fence = false;
@@ -435,7 +548,7 @@ function renderMarkdown(raw) {
   const flushTable = () => {
     if (!table.length) return;
     if (table.length === 1) {
-      push(`<p class="md-p">${formatInline(escapeHtml(table[0]))}</p>`);
+      push(`<p class="md-p">${formatInline(escapeHtml(table[0]), ctx)}</p>`);
       table = [];
       return;
     }
@@ -444,7 +557,7 @@ function renderMarkdown(raw) {
       const cells = row.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
       if (r === 1 && cells.every((c) => /^[:\-]+$/.test(c))) return;
       const tag = r === 0 ? 'th' : 'td';
-      html += `<tr>${cells.map((c) => `<${tag}>${formatInline(escapeHtml(c))}</${tag}>`).join('')}</tr>`;
+      html += `<tr>${cells.map((c) => `<${tag}>${formatInline(escapeHtml(c), ctx)}</${tag}>`).join('')}</tr>`;
     });
     push(`${html}</table>`);
     table = [];
@@ -494,7 +607,7 @@ function renderMarkdown(raw) {
       const rest = t.slice('🤖 Claude:'.length).trim();
       closeGroup();
       push(`<div class="md-claude-turn">${icon('spark', 14)} Claude</div>`);
-      if (rest) push(`<p class="md-p">${formatInline(escapeHtml(rest))}</p>`);
+      if (rest) push(`<p class="md-p">${formatInline(escapeHtml(rest), ctx)}</p>`);
       continue;
     }
     if (t.startsWith('⏹')) {
@@ -505,7 +618,7 @@ function renderMarkdown(raw) {
     const tool = t.match(/^🔧\s*\[Tool:\s*([^\]]+)\]\s*(.*)$/);
     if (tool) {
       push(
-        `<div class="md-tool-line">${icon('terminal', 13)}<b>${escapeHtml(tool[1])}</b><span>${escapeHtml(tool[2])}</span></div>`
+        `<div class="md-tool-line">${icon('terminal', 13)}<b>${escapeHtml(tool[1])}</b><span>${linkFilePaths(escapeHtml(tool[2]), ctx)}</span></div>`
       );
       continue;
     }
@@ -515,14 +628,14 @@ function renderMarkdown(raw) {
     }
     const h = t.match(/^(#{1,4})\s+(.+)$/);
     if (h) {
-      push(`<div class="md-h${Math.min(3, h[1].length)}">${formatInline(escapeHtml(h[2]))}</div>`);
+      push(`<div class="md-h${Math.min(3, h[1].length)}">${formatInline(escapeHtml(h[2]), ctx)}</div>`);
       continue;
     }
     const ul = line.match(/^(\s*)([-*•·])\s+(.+)$/);
     if (ul) {
       const indent = Math.min(48, Math.floor(ul[1].length / 2) * 14);
       push(
-        `<div class="md-li" style="margin-left:${indent}px"><span class="md-li-bullet">•</span><div>${formatInline(escapeHtml(ul[3]))}</div></div>`
+        `<div class="md-li" style="margin-left:${indent}px"><span class="md-li-bullet">•</span><div>${formatInline(escapeHtml(ul[3]), ctx)}</div></div>`
       );
       continue;
     }
@@ -530,15 +643,15 @@ function renderMarkdown(raw) {
     if (ol) {
       const indent = Math.min(48, Math.floor(ol[1].length / 2) * 14);
       push(
-        `<div class="md-li" style="margin-left:${indent}px"><span class="md-li-bullet">${escapeHtml(ol[2].trim())}</span><div>${formatInline(escapeHtml(ol[3]))}</div></div>`
+        `<div class="md-li" style="margin-left:${indent}px"><span class="md-li-bullet">${escapeHtml(ol[2].trim())}</span><div>${formatInline(escapeHtml(ol[3]), ctx)}</div></div>`
       );
       continue;
     }
     if (t.startsWith('> ')) {
-      push(`<div class="md-quote">${formatInline(escapeHtml(t.slice(2)))}</div>`);
+      push(`<div class="md-quote">${formatInline(escapeHtml(t.slice(2)), ctx)}</div>`);
       continue;
     }
-    push(`<p class="md-p">${formatInline(escapeHtml(line))}</p>`);
+    push(`<p class="md-p">${formatInline(escapeHtml(line), ctx)}</p>`);
   }
   flushUser();
   flushTable();
@@ -1395,7 +1508,7 @@ function renderViewer({ scroll = null } = {}) {
       <div class="viewer-head"><b>${escapeHtml(viewer.title || 'บทสนทนา')}</b><span>${escapeHtml(viewerMetaText(viewer.meta))}</span></div>
       <button class="icon-btn" ${act('closeViewer')} aria-label="ปิด" title="ปิด (Esc)">${icon('x', 18)}</button>
     </div>
-    <div class="viewer-body output-body" id="viewer-body" tabindex="0">${older}${markText(renderMarkdown(viewer.lines.join('\n\n')), viewer.mark)}${newer}</div>`;
+    <div class="viewer-body output-body" id="viewer-body" tabindex="0">${older}${markText(renderMarkdown(viewer.lines.join('\n\n'), { sessionId: viewer.sessionId }), viewer.mark)}${newer}</div>`;
   const nb = $('#viewer-body', el);
   if (scroll === 'bottom' || scroll === 'bottom-mark') nb.scrollTop = nb.scrollHeight;
   else if (scroll === 'keep-older') nb.scrollTop = prevTop + (nb.scrollHeight - prevHeight);
@@ -1514,7 +1627,7 @@ function syncOutput(s, force = false) {
   if (!text) {
     body.innerHTML = `<div class="output-empty">ยังไม่มีข้อความจากห้องนี้</div>`;
   } else if (ui.mdMode) {
-    body.innerHTML = control + renderMarkdown(text);
+    body.innerHTML = control + renderMarkdown(text, { sessionId: s.id });
   } else {
     body.innerHTML = `${control}<div class="output-raw"></div>`;
     body.querySelector('.output-raw').textContent = text;
@@ -2994,8 +3107,14 @@ const Actions = {
     if (ui.expanded && s && ta && !ta.disabled) ta.focus({ preventScroll: true });
   },
 
-  async openInVsCode(id, file, line) {
-    const r = await postJson('/api/session/open-vscode', { sessionId: id, file: file || undefined, line: line || 1 });
+  /** The Files panel, a diff's line number, and any path clicked in a room's chat. */
+  async openInVsCode(id, file, line, column) {
+    const r = await postJson('/api/session/open-vscode', {
+      sessionId: id || undefined,
+      file: file || undefined,
+      line: line || 1,
+      column: column || 1,
+    });
     if (!r.ok || !r.data.uri) return toast(`เปิด VS Code ไม่ได้: ${r.data.error || r.status}`, 'err');
     openVscodeUri(r.data.uri);
     toast(cleanMsg(r.data.message));

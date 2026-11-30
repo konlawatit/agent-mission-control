@@ -51,11 +51,13 @@ function startFakeGora() {
     token: GOOD_TOKEN,
     me: { userId: 'u-1', email: 'me@example.com', displayName: 'คนทดสอบ' },
     items: [],
+    doneItems: [], // my cards finished in a running sprint
+    boards: {}, // projectKey -> what GET /api/boards answers
     details: {},
     comments: {},
     posted: [],
     requests: [],
-    fail: null, // { method, match: RegExp, status, body }
+    fail: null, // { method, match: RegExp (path), query?: RegExp, status, body }
     delayMs: 0,
   };
   const server = http.createServer((req, res) => {
@@ -73,8 +75,9 @@ function startFakeGora() {
           res.end(body);
         }, state.delayMs);
       };
-      if (state.fail && state.fail.method === req.method && state.fail.match.test(url.pathname)) {
-        return send(state.fail.status, state.fail.body);
+      const fail = state.fail;
+      if (fail && fail.method === req.method && fail.match.test(url.pathname) && (!fail.query || fail.query.test(url.search))) {
+        return send(fail.status, fail.body);
       }
       if (url.pathname === '/api/me') {
         return send(200, authorized ? state.me : { userId: null, email: null, displayName: null });
@@ -82,10 +85,17 @@ function startFakeGora() {
       if (!authorized) return send(401, { title: 'Unauthorized', status: 401 });
       if (req.method === 'GET' && url.pathname === '/api/work-items') {
         assert.strictEqual(url.searchParams.get('assigneeIds'), '@me');
-        assert.strictEqual(url.searchParams.get('complete'), 'false');
+        assert.strictEqual(url.searchParams.get('orderBy'), 'rank');
+        const done = url.searchParams.get('complete') === 'true';
+        if (done) assert.strictEqual(url.searchParams.get('sprintKey'), '(active)');
+        else assert.strictEqual(url.searchParams.get('complete'), 'false');
+        const list = done ? state.doneItems : state.items;
         const take = Number(url.searchParams.get('take'));
         const skip = Number(url.searchParams.get('skip'));
-        return send(200, { total: state.items.length, items: state.items.slice(skip, skip + take) });
+        return send(200, { total: list.length, items: list.slice(skip, skip + take) });
+      }
+      if (req.method === 'GET' && url.pathname === '/api/boards') {
+        return send(200, state.boards[url.searchParams.get('projectKey')] || []);
       }
       const m = /^\/api\/work-items\/([^/]+)(\/comments)?$/.exec(url.pathname);
       if (m) {
@@ -140,9 +150,9 @@ async function testClient(gora) {
   let items = await client.listAssigned();
   assert.strictEqual(items.length, 230);
   assert.deepStrictEqual(state.requests.map((r) => r.query), [
-    '?assigneeIds=@me&complete=false&take=100&skip=0',
-    '?assigneeIds=@me&complete=false&take=100&skip=100',
-    '?assigneeIds=@me&complete=false&take=100&skip=200',
+    '?assigneeIds=@me&complete=false&orderBy=rank&take=100&skip=0',
+    '?assigneeIds=@me&complete=false&orderBy=rank&take=100&skip=100',
+    '?assigneeIds=@me&complete=false&orderBy=rank&take=100&skip=200',
   ]);
   state.items = Array.from({ length: 350 }, (_, i) => cardItem(i + 1));
   state.requests = [];
@@ -151,6 +161,18 @@ async function testClient(gora) {
   assert.strictEqual(state.requests.length, 3);
   state.items = [];
   assert.deepStrictEqual(await client.listAssigned(), []);
+
+  // The cards I finished in a running sprint, and a project's boards.
+  state.doneItems = [cardItem(40, { statusKey: 'done' })];
+  state.requests = [];
+  assert.deepStrictEqual((await client.listDoneInRunningSprints()).map((i) => i.key), ['VENIO-40']);
+  assert.strictEqual(state.requests.at(-1).query, '?assigneeIds=@me&complete=true&sprintKey=(active)&orderBy=rank&take=100&skip=0');
+  state.doneItems = [];
+  state.boards.venio = [{ key: 'b', columns: [] }];
+  assert.deepStrictEqual(await client.listBoards('venio'), [{ key: 'b', columns: [] }]);
+  assert.strictEqual(state.requests.at(-1).query, '?projectKey=venio');
+  assert.deepStrictEqual(await client.listBoards('nothing'), []);
+  state.boards = {};
 
   // One card and its comments; keys are path-encoded.
   state.items = [cardItem(7)];
@@ -389,8 +411,26 @@ async function expectDeskError(promiseOrFn, status, label) {
 
 const pmDoc = (...paras) => JSON.stringify({ type: 'doc', content: paras.map((t) => ({ type: 'paragraph', content: [{ type: 'text', text: t }] })) });
 
+const VENIO_BOARDS = [
+  { key: 'other', name: 'บอร์ดรอง', position: 10, columns: [{ name: 'All', position: 0, statusKeys: ['in-progress'] }] },
+  {
+    key: 'main',
+    name: 'Venio board',
+    position: 0,
+    runningSprints: [{ key: 's7', name: 'Sprint 7' }, null],
+    columns: [
+      { name: 'Done', position: 20, statusKeys: ['done'] },
+      { name: 'To Do', position: 0, statusKeys: ['to_do', 'new'] },
+      { name: 'In Progress', position: 10, statusKeys: ['in-progress'] },
+      { name: '  ', position: 30, statusKeys: ['x'] },
+    ],
+  },
+];
+
 function seedCards(state) {
   state.items = [cardItem(1), cardItem(3), cardItem(2)];
+  state.doneItems = [cardItem(5, { statusKey: 'done', statusName: 'Done', statusCategoryKey: 'done' }), cardItem(3)];
+  state.boards = { venio: VENIO_BOARDS };
   state.details['VENIO-3'] = { ...cardItem(3), description: pmDoc('กด submit สองครั้งแล้วค้าง', 'เกิดบน Chrome'), commentCount: 2 };
   state.comments['VENIO-3'] = [
     { id: 'c9', authorName: 'สมชาย', authorIsServiceAccount: false, body: pmDoc('ยังเจออยู่'), createdAt: '2026-11-29T08:00:00Z' },
@@ -426,29 +466,55 @@ async function testConfigAndCards(gora) {
   assert.deepStrictEqual(saved.me, { id: 'u-1', name: 'คนทดสอบ' });
   if (process.platform !== 'win32') assert.strictEqual(fs.statSync(configFile).mode & 0o777, 0o600, 'gora.json is private');
 
-  // My open cards, newest update first, each with its run summary; cached for a minute.
+  // My open cards in Gora's board order, then the ones I finished in a running sprint (a card in
+  // both shows once), each with its run summary; the project's first board; cached for a minute.
   state.requests = [];
   let list = await desk.listCards();
-  assert.deepStrictEqual(list.cards.map((c) => c.key), ['VENIO-3', 'VENIO-2', 'VENIO-1']);
-  assert.strictEqual(list.cards[0].url, 'https://gora.go5.li/work-items/VENIO-3');
-  assert.strictEqual(list.cards[0].run, null);
+  assert.deepStrictEqual(list.cards.map((c) => c.key), ['VENIO-1', 'VENIO-3', 'VENIO-2', 'VENIO-5']);
+  assert.strictEqual(list.cards[1].url, 'https://gora.go5.li/work-items/VENIO-3');
+  assert.strictEqual(list.cards[1].run, null);
   assert.ok(!('token' in list.cards[0]));
+  assert.deepStrictEqual(list.boards, {
+    venio: {
+      name: 'Venio board',
+      columns: [
+        { name: 'To Do', statusKeys: ['to_do', 'new'] },
+        { name: 'In Progress', statusKeys: ['in-progress'] },
+        { name: 'Done', statusKeys: ['done'] },
+      ],
+      sprints: ['Sprint 7'],
+    },
+  });
+  assert.strictEqual(state.requests.length, 3, 'open cards, done cards, one board list per project');
   await desk.listCards();
-  assert.strictEqual(state.requests.length, 1, 'the second list comes from the cache');
+  assert.strictEqual(state.requests.length, 3, 'the second list comes from the cache');
   state.items.push(cardItem(9));
   list = await desk.listCards({ refresh: true });
-  assert.strictEqual(state.requests.length, 2, 'refresh fetches again');
-  assert.strictEqual(list.cards[0].key, 'VENIO-9');
+  assert.strictEqual(state.requests.length, 6, 'refresh fetches again');
+  assert.deepStrictEqual(list.cards.map((c) => c.key), ['VENIO-1', 'VENIO-3', 'VENIO-2', 'VENIO-9', 'VENIO-5']);
 
-  // One card: description and comments as text, newest comment first.
+  // The Done column and the boards only shape the page: Gora refusing them still lists my cards.
+  state.fail = { method: 'GET', match: /^\/api\/(boards|work-items)$/, query: /complete=true|projectKey/, status: 500, body: { error: 'down' } };
+  list = await desk.listCards({ refresh: true });
+  assert.deepStrictEqual(list.cards.map((c) => c.key), ['VENIO-1', 'VENIO-3', 'VENIO-2', 'VENIO-9']);
+  assert.deepStrictEqual(list.boards, {});
+  state.fail = { method: 'GET', match: /^\/api\/work-items$/, query: /complete=false/, status: 500, body: { error: 'down' } };
+  await expectGoraError(desk.listCards({ refresh: true }), 500, 'the open cards are the list');
+  state.fail = null;
+
+  // One card: description and comments as text for the prompt and as HTML for the page, newest
+  // comment first, the latest 20 of them.
+  state.requests = [];
   const detail = await desk.getCard('venio-3');
   assert.strictEqual(detail.card.key, 'VENIO-3');
   assert.strictEqual(detail.card.description, 'กด submit สองครั้งแล้วค้าง\n\nเกิดบน Chrome');
+  assert.strictEqual(detail.card.descriptionHtml, '<p>กด submit สองครั้งแล้วค้าง</p><p>เกิดบน Chrome</p>');
   assert.strictEqual(detail.card.commentCount, 2);
-  assert.deepStrictEqual(detail.comments.map((c) => [c.id, c.authorName, c.text, c.authorIsServiceAccount]), [
-    ['c9', 'สมชาย', 'ยังเจออยู่', false],
-    ['c8', 'บอท', 'ข้อความธรรมดา', true],
+  assert.deepStrictEqual(detail.comments.map((c) => [c.id, c.authorName, c.text, c.html, c.authorIsServiceAccount]), [
+    ['c9', 'สมชาย', 'ยังเจออยู่', '<p>ยังเจออยู่</p>', false],
+    ['c8', 'บอท', 'ข้อความธรรมดา', null, true],
   ]);
+  assert.ok(state.requests.some((r) => r.path === '/api/work-items/VENIO-3/comments' && r.query === '?order=newest&take=20'));
   assert.strictEqual(detail.run, null);
   assert.strictEqual(detail.folder, null);
   await expectGoraError(desk.getCard('VENIO-404'), 404, 'a card Gora does not have');
@@ -846,7 +912,8 @@ async function testHttp(gora) {
     // Cards.
     res = await get(port, '/api/gora/cards');
     assert.strictEqual(res.status, 200);
-    assert.deepStrictEqual(res.json.cards.map((c) => c.key), ['VENIO-3', 'VENIO-2', 'VENIO-1']);
+    assert.deepStrictEqual(res.json.cards.map((c) => c.key), ['VENIO-1', 'VENIO-3', 'VENIO-2', 'VENIO-5']);
+    assert.deepStrictEqual(res.json.boards.venio.columns.map((c) => c.name), ['To Do', 'In Progress', 'Done']);
     assert.ok(res.json.fetchedAt);
     res = await get(port, '/api/gora/cards?refresh=1');
     assert.strictEqual(res.status, 200);
@@ -854,6 +921,7 @@ async function testHttp(gora) {
     assert.strictEqual(res.status, 200);
     assert.strictEqual(res.json.card.description, 'กด submit สองครั้งแล้วค้าง\n\nเกิดบน Chrome');
     assert.strictEqual(res.json.comments[0].text, 'ยังเจออยู่');
+    assert.strictEqual(res.json.comments[0].html, '<p>ยังเจออยู่</p>');
     assert.strictEqual(res.json.run, null);
     res = await get(port, '/api/gora/cards/VENIO-404');
     assert.strictEqual(res.status, 502, 'a Gora error is a 502');

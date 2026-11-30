@@ -33,7 +33,9 @@ in the Gora web app (not by an agent). Send `Authorization: Bearer <token>`.
 | Use | Request | Notes |
 |---|---|---|
 | Who am I | `GET /api/me` | `{ userId, email, displayName, ... }` |
-| My open cards | `GET /api/work-items?assigneeIds=@me&complete=false&take=100&skip=N` | `{ total, items: [...] }`. Page until `total` (cap 300). Each item has `key, projectKey, projectName, summary, typeKey, typeName, statusKey, statusName, statusCategoryKey, priorityKey, priorityName, assigneeName, updatedAt, createdAt, sprintName, parentKey, parentSummary`. Sort by `updatedAt` desc on our side. |
+| My open cards | `GET /api/work-items?assigneeIds=@me&complete=false&orderBy=rank&take=100&skip=N` | `{ total, items: [...] }`. Page until `total` (cap 300). Each item has `key, projectKey, projectName, summary, typeKey, typeName, statusKey, statusName, statusCategoryKey, priorityKey, priorityName, assigneeName, updatedAt, createdAt, sprintName, parentKey, parentSummary`. `orderBy=rank` is the order Gora's board shows. |
+| My cards done this sprint | `GET /api/work-items?assigneeIds=@me&complete=true&sprintKey=(active)&orderBy=rank&take=100` | The board's Done column. |
+| A project's boards | `GET /api/boards?projectKey=<key>` | Each board has `position`, `columns: [{ name, position, statusKeys }]` and `runningSprints: [{ name }]`. The one at position 0 is the board Gora opens (CPT: To Do, In Progress, Ready to Verify, Testing, Waiting to Deploy, Done). |
 | One card | `GET /api/work-items/{key}` | Adds `description` (null, plain text, or a ProseMirror JSON string), `commentCount`, `availableTransitions`, `fields`, ... |
 | Latest comments | `GET /api/work-items/{key}/comments?order=newest&take=5` | Array of `{ id, authorName, authorIsServiceAccount, body, createdAt }`. `body` is a ProseMirror JSON string: `{"type":"doc","content":[...]}` with nodes `paragraph, heading(attrs.level), bullet_list, ordered_list, list_item, code_block, table, table_row, table_header, table_cell, image, hard_break`, and marks `strong, em, code, link(attrs.href)`. |
 | Post a comment | `POST /api/work-items/{key}/comments` body `{ "body": "<ProseMirror JSON string>" }` | Internal by default. Answers the comment, with its `id`. |
@@ -93,13 +95,23 @@ appended to the draft; I can edit or delete it before posting.
 
 1. **Setup.** The tab shows a setup card until a token is saved. I paste a token, the server checks
    it with `GET /api/me` (a null `userId` is a refusal), saves it and answers my name.
-2. **List.** My open cards, newest update first, with search over key and summary, a project filter
-   and a "มีห้องรับผิดชอบ" filter. Each row shows key, summary, type, status, priority, when it was
-   updated, and, when a room holds it, the room's name, the current step and its state. The list is
-   cached for 60 s on the server; a refresh button forces a fetch.
-3. **Card.** Header with key (a link to Gora), summary, type, status, priority. The description and
-   the latest comments as read-only text. The room section: the room that holds it (with a button
-   to open its chat), or a picker of live rooms plus "เปิดห้องใหม่" in the project's folder.
+2. **Board.** My cards in columns by status, laid out like Gora's own board (added 2026-11-30 after
+   the first look: "จัด layout ให้เหมือน jira เลยที่จะแยกตาม state"). The columns are the shown
+   projects' first boards, empty ones included, merged by name; a status no column holds gets a
+   column of its own, placed by its category. Cards keep Gora's rank order. Above the board: search
+   over key and summary, a sprint filter that opens on the running sprint (with "ทุก sprint", each
+   other sprint and "ไม่อยู่ใน sprint", each with a count), a project filter and "มีห้องรับผิดชอบ".
+   A card shows its summary, type, key, priority and age, and, when a room holds it, the room's
+   name, the current step and its state. The list is cached for 60 s on the server; a refresh
+   button forces a fetch.
+3. **Card.** A panel over the board (Esc or the scrim closes it). The left column is the card:
+   description, the steps Claude did on it, and the 20 latest comments, newest first, each with
+   its author's initials and time. The server draws descriptions and comments from Gora's stored
+   doc into escaped HTML (real tables, headings, lists, quotes, code, mentions, attachment names;
+   a link keeps only an http(s) or mailto address), so they read as they do on the card; a long
+   comment opens folded. The right column has the details (status, priority, type, sprint,
+   parent, project, dates) and "สั่ง Claude": the room that holds it (with a button to open its
+   chat), or a picker of live rooms plus "เปิดห้องใหม่" in the project's folder.
 4. **Step.** The three step buttons and a box for my own instruction. Pressing one sends the prompt
    to the room (`bridge.dispatchCommand(..., { noQueue: true })`), records the step as `running`,
    and the card and the room both show it. Refused with a reason: no room, room not live or without
@@ -128,8 +140,8 @@ appended to the draft; I can edit or delete it before posting.
 |---|---|
 | `GET /api/gora/status` | `{ configured, me, webBase }` |
 | `POST /api/gora/config` `{ token }` | Check and save; `{ token: "" }` signs out |
-| `GET /api/gora/cards[?refresh=1]` | `{ cards, fetchedAt }`, each card with its run summary |
-| `GET /api/gora/cards/:key` | `{ card, comments, run }` |
+| `GET /api/gora/cards[?refresh=1]` | `{ cards, boards, fetchedAt }`, each card with its run summary; `boards[projectKey] = { name, columns: [{ name, statusKeys }], sprints }` |
+| `GET /api/gora/cards/:key` | `{ card, comments, run }`; `card.descriptionHtml` and each comment's `html` are the drawn doc (null for plain text) |
 | `POST /api/gora/cards/:key/room` `{ sessionId }` | Bind a live room; remembers its folder for the project |
 | `POST /api/gora/cards/:key/open-room` `{ cwd }` | Open a terminal room in that folder and bind it |
 | `POST /api/gora/cards/:key/steps` `{ kind, note }` | Start a step |

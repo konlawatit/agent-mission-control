@@ -13,7 +13,7 @@
 const fs = require('fs');
 const path = require('path');
 const { GoraClient, GoraError, DEFAULT_API_BASE, DEFAULT_WEB_BASE } = require('./gora-client');
-const { docToText, markdownToDocString } = require('./gora-doc');
+const { docToText, docToHtml, markdownToDocString } = require('./gora-doc');
 const { hasTerminal, answerKey, lastAssistantTextFromTranscript } = require('./quest-runner');
 
 const CONFIG_FILE = 'gora.json';
@@ -31,6 +31,7 @@ const MAX_DESCRIPTION = 20000;
 const MAX_COMMENT_TEXT = 4000;
 const CONTEXT_DIR = 'gora-cards';
 const PROMPT_COMMENTS = 5;
+const SHOWN_COMMENTS = 20; // the latest comments the card shows; the prompt's file keeps PROMPT_COMMENTS
 const MAX_DETAILS = 100; // cards whose detail is cached
 const KEY_RE = /^[A-Za-z][A-Za-z0-9_]{0,40}-\d{1,9}$/;
 const STEP_STATES = new Set(['running', 'answered', 'failed']);
@@ -209,8 +210,23 @@ function cardFields(item, webBase) {
   };
 }
 
-function byUpdatedDesc(a, b) {
-  return (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0);
+/**
+ * The board Gora opens for a project (the first by position): its columns in order, each with the
+ * status keys it holds, and the names of its running sprints. Null when the project has none.
+ */
+function boardFields(list) {
+  const byPosition = (a, b) => (Number(a.position) || 0) - (Number(b.position) || 0);
+  const board = (Array.isArray(list) ? list : []).filter((b) => b && Array.isArray(b.columns)).sort(byPosition)[0];
+  if (!board) return null;
+  const columns = board.columns
+    .filter((c) => c && typeof c.name === 'string' && c.name.trim())
+    .sort(byPosition)
+    .map((c) => ({ name: c.name.trim(), statusKeys: (Array.isArray(c.statusKeys) ? c.statusKeys : []).map(String) }));
+  if (!columns.length) return null;
+  const sprints = (Array.isArray(board.runningSprints) ? board.runningSprints : [])
+    .map((s) => s && s.name)
+    .filter((name) => typeof name === 'string' && name);
+  return { name: typeof board.name === 'string' ? board.name : '', columns, sprints };
 }
 
 function mirrorOf(run) {
@@ -370,15 +386,33 @@ class GoraDesk {
 
   // ---------- cards ----------
 
-  /** My open cards, newest update first, each with its run summary. Cached for a minute. */
+  /**
+   * `{ cards, boards, fetchedAt }`: my open cards and the ones I finished in a running sprint, in
+   * board order, each with its run summary; and the board of each project they come from, so the
+   * page can lay them out in the columns Gora shows. Cached for a minute.
+   */
   async listCards({ refresh = false } = {}) {
     const client = this._requireClient();
     if (refresh || !this._cards || this.now() - this._cards.at >= this.cacheMs) {
-      const items = await client.listAssigned();
-      this._cards = { at: this.now(), cards: items.map((item) => cardFields(item, this.config.webBase)).sort(byUpdatedDesc) };
+      // The Done column and the boards only shape the page: without them the open cards still show.
+      const [open, done] = await Promise.all([client.listAssigned(), client.listDoneInRunningSprints().catch(() => [])]);
+      const seen = new Set();
+      const cards = [...open, ...done]
+        .map((item) => cardFields(item, this.config.webBase))
+        .filter((card) => card.key && !seen.has(card.key) && seen.add(card.key));
+      const boards = {};
+      const projects = [...new Set(cards.map((card) => card.projectKey).filter(Boolean))];
+      await Promise.all(
+        projects.map(async (project) => {
+          const board = boardFields(await client.listBoards(project).catch(() => []));
+          if (board) boards[project] = board;
+        })
+      );
+      this._cards = { at: this.now(), cards, boards };
     }
     return {
       cards: this._cards.cards.map((card) => ({ ...card, run: this._runSummary(card.key) })),
+      boards: this._cards.boards,
       fetchedAt: new Date(this._cards.at).toISOString(),
     };
   }
@@ -399,12 +433,14 @@ class GoraDesk {
   async _detail(client, key, refresh) {
     const cached = this._details.get(key);
     if (!refresh && cached && this.now() - cached.at < this.cacheMs) return cached;
-    const [item, comments] = await Promise.all([client.getItem(key), client.listComments(key, PROMPT_COMMENTS)]);
+    const [item, comments] = await Promise.all([client.getItem(key), client.listComments(key, SHOWN_COMMENTS)]);
+    // `text` feeds the prompt's card file; `html` (null for a plain-text body) is what the page draws.
     const entry = {
       at: this.now(),
       card: {
         ...cardFields({ ...item, key: (item && item.key) || key }, this.config.webBase),
         description: docToText(item && item.description),
+        descriptionHtml: docToHtml(item && item.description),
         commentCount: Number.isFinite(Number(item && item.commentCount)) ? Number(item.commentCount) : null,
       },
       comments: comments.map((c) => ({
@@ -413,6 +449,7 @@ class GoraDesk {
         authorIsServiceAccount: Boolean(c.authorIsServiceAccount),
         createdAt: typeof c.createdAt === 'string' ? c.createdAt : null,
         text: docToText(c.body),
+        html: docToHtml(c.body),
       })),
     };
     this._details.delete(key);

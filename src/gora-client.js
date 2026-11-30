@@ -1,6 +1,6 @@
 /**
- * Gora's REST API, read with a personal access token: who the token belongs to, my open cards,
- * one card, its latest comments, and posting a comment. Every failure is a GoraError carrying
+ * Gora's REST API, read with a personal access token: who the token belongs to, my cards, a
+ * project's boards, one card, its latest comments, and posting a comment. Every failure is a GoraError carrying
  * Gora's HTTP status (0 when Gora never answered) and the message Gora gave.
  */
 
@@ -75,17 +75,33 @@ class GoraClient {
     return this._request('GET', '/api/me');
   }
 
-  /** My open cards, every page (at most 300). */
-  async listAssigned() {
+  /** Work items for a query, in board order (rank), every page up to `max`. */
+  async _listItems(query, max) {
     const items = [];
-    for (let skip = 0; skip < MAX_CARDS; skip += PAGE_SIZE) {
-      const page = await this._request('GET', `/api/work-items?assigneeIds=@me&complete=false&take=${PAGE_SIZE}&skip=${skip}`);
+    for (let skip = 0; skip < max; skip += PAGE_SIZE) {
+      const page = await this._request('GET', `/api/work-items?${query}&orderBy=rank&take=${PAGE_SIZE}&skip=${skip}`);
       if (!page || !Array.isArray(page.items)) throw new GoraError(200, 'Gora ส่งรายการการ์ดมาในรูปแบบที่อ่านไม่ได้');
       items.push(...page.items);
       const total = Number(page.total);
       if (!page.items.length || items.length >= (Number.isFinite(total) ? total : items.length)) break;
     }
-    return items.slice(0, MAX_CARDS);
+    return items.slice(0, max);
+  }
+
+  /** My open cards (at most 300). */
+  listAssigned() {
+    return this._listItems('assigneeIds=@me&complete=false', MAX_CARDS);
+  }
+
+  /** My finished cards in the sprints running now: the board's Done column. */
+  listDoneInRunningSprints() {
+    return this._listItems(`assigneeIds=@me&complete=true&sprintKey=${encodeURIComponent('(active)')}`, PAGE_SIZE);
+  }
+
+  /** A project's boards, each with its columns (name and status keys) and running sprints. */
+  async listBoards(projectKey) {
+    const list = await this._request('GET', `/api/boards?projectKey=${encodeURIComponent(projectKey)}`);
+    return Array.isArray(list) ? list : [];
   }
 
   getItem(key) {

@@ -1,7 +1,7 @@
 /**
  * Gora stores descriptions and comments as ProseMirror documents (a JSON string). This turns one
- * into readable Markdown-like text (for the dashboard and for prompts), and turns the Markdown a
- * person confirmed into a ProseMirror document (for posting a comment). Pure, no I/O.
+ * into Markdown-like text (for prompts) or escaped HTML (for the dashboard), and turns the Markdown
+ * a person confirmed into a ProseMirror document (for posting a comment). Pure, no I/O.
  */
 
 /** A ProseMirror doc object from a value Gora sent: a JSON string, an object, or null. */
@@ -27,10 +27,14 @@ function inlineText(nodes) {
   return (nodes || []).map(inlineNode).join('');
 }
 
+const attr = (node, name) => (node && node.attrs && typeof node.attrs[name] === 'string' ? node.attrs[name] : '');
+
 function inlineNode(node) {
   if (!node) return '';
   if (node.type === 'hard_break') return '\n';
   if (node.type === 'image') return '[image]';
+  if (node.type === 'media') return `[ไฟล์แนบ: ${attr(node, 'fileName') || 'ไม่มีชื่อ'}]`;
+  if (node.type === 'mention') return `@${attr(node, 'text').replace(/^@/, '')}`;
   if (node.type !== 'text') return inlineText(node.content);
   const marks = Array.isArray(node.marks) ? node.marks : [];
   let text = String(node.text || '');
@@ -90,6 +94,8 @@ function blockText(node) {
     case 'table_cell':
       return (node.content || []).map(blockText).filter(Boolean).join(' ').replace(/\n/g, ' ');
     case 'image':
+    case 'media':
+    case 'mention':
     case 'hard_break':
     case 'text':
       return inlineNode(node);
@@ -111,6 +117,118 @@ function docToText(value) {
     .filter((t) => t.trim())
     .join('\n\n')
     .trim();
+}
+
+// ---------- ProseMirror to HTML ----------
+// Gora's own nodes become the same elements Gora draws (real tables, lists, quotes), so a comment
+// reads as it does on the card. Every text is escaped; a link keeps only an http(s) or mailto href.
+
+const escapeHtml = (s) =>
+  String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
+function safeHref(href) {
+  const h = typeof href === 'string' ? href.trim() : '';
+  return /^(https?:\/\/|mailto:)/i.test(h) ? h : '';
+}
+
+// Innermost first: code inside bold inside a link reads <a><strong><code>.
+const MARK_TAGS = [
+  ['code', '<code>', '</code>'],
+  ['em', '<em>', '</em>'],
+  ['strong', '<strong>', '</strong>'],
+];
+
+function inlineHtml(nodes) {
+  return (nodes || []).map(inlineNodeHtml).join('');
+}
+
+function inlineNodeHtml(node) {
+  if (!node) return '';
+  switch (node.type) {
+    case 'hard_break':
+      return '<br>';
+    case 'mention':
+      return `<span class="gd-mention">@${escapeHtml(attr(node, 'text').replace(/^@/, ''))}</span>`;
+    case 'image':
+    case 'media':
+      return `<span class="gd-file">ไฟล์แนบ: ${escapeHtml(attr(node, 'fileName') || attr(node, 'alt') || 'ไม่มีชื่อ')}</span>`;
+    case 'text': {
+      const marks = Array.isArray(node.marks) ? node.marks.filter(Boolean) : [];
+      let html = escapeHtml(node.text || '');
+      for (const [type, open, close] of MARK_TAGS) if (marks.some((m) => m.type === type)) html = open + html + close;
+      const link = marks.find((m) => m.type === 'link');
+      const href = link ? safeHref(link.attrs && link.attrs.href) : '';
+      return href ? `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${html}</a>` : html;
+    }
+    default:
+      return inlineHtml(node.content);
+  }
+}
+
+/** A table cell's spans, only when they are small whole numbers. */
+function spanAttrs(node) {
+  const out = [];
+  for (const name of ['colspan', 'rowspan']) {
+    const n = Number(node.attrs && node.attrs[name]);
+    if (Number.isInteger(n) && n > 1 && n <= 50) out.push(` ${name}="${n}"`);
+  }
+  return out.join('');
+}
+
+function blocksHtml(nodes) {
+  return (nodes || []).map(blockHtml).join('');
+}
+
+function blockHtml(node) {
+  if (!node) return '';
+  switch (node.type) {
+    case 'paragraph': {
+      const html = inlineHtml(node.content);
+      return html ? `<p>${html}</p>` : '';
+    }
+    case 'heading': {
+      const level = Math.min(6, Math.max(1, Number(node.attrs && node.attrs.level) || 1));
+      return `<h${level}>${inlineHtml(node.content)}</h${level}>`;
+    }
+    case 'bullet_list':
+      return `<ul>${blocksHtml(node.content)}</ul>`;
+    case 'ordered_list': {
+      const start = Number(node.attrs && node.attrs.order);
+      return `<ol${Number.isInteger(start) && start !== 1 && start >= 0 ? ` start="${start}"` : ''}>${blocksHtml(node.content)}</ol>`;
+    }
+    case 'list_item':
+      return `<li>${blocksHtml(node.content)}</li>`;
+    case 'code_block':
+      return `<pre><code>${escapeHtml((node.content || []).map((n) => (n && n.text) || '').join(''))}</code></pre>`;
+    case 'blockquote':
+      return `<blockquote>${blocksHtml(node.content)}</blockquote>`;
+    case 'horizontal_rule':
+      return '<hr>';
+    case 'table':
+      return `<div class="gd-table"><table>${blocksHtml(node.content)}</table></div>`;
+    case 'table_row':
+      return `<tr>${blocksHtml(node.content)}</tr>`;
+    case 'table_header':
+      return `<th${spanAttrs(node)}>${blocksHtml(node.content)}</th>`;
+    case 'table_cell':
+      return `<td${spanAttrs(node)}>${blocksHtml(node.content)}</td>`;
+    case 'image':
+    case 'media':
+      return `<p>${inlineNodeHtml(node)}</p>`;
+    case 'text':
+    case 'hard_break':
+    case 'mention':
+      return inlineNodeHtml(node);
+    default:
+      // A node this does not know: its content still shows.
+      return blocksHtml(node.content);
+  }
+}
+
+/** HTML for a ProseMirror doc (object or JSON string); null when the value is not a doc. */
+function docToHtml(value) {
+  const doc = parseDoc(value);
+  return doc ? blocksHtml(doc.content) : null;
 }
 
 // ---------- Markdown to ProseMirror ----------
@@ -275,4 +393,4 @@ function markdownToDocString(markdown) {
   return JSON.stringify(markdownToDoc(markdown));
 }
 
-module.exports = { parseDoc, docToText, markdownToDoc, markdownToDocString };
+module.exports = { parseDoc, docToText, docToHtml, markdownToDoc, markdownToDocString };

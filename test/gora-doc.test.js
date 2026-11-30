@@ -1,9 +1,9 @@
 /**
- * Gora's ProseMirror documents: readable text from a stored description or comment, and a doc
- * from the Markdown a person confirmed (src/gora-doc.js).
+ * Gora's ProseMirror documents: readable text and safe HTML from a stored description or
+ * comment, and a doc from the Markdown a person confirmed (src/gora-doc.js).
  */
 const assert = require('assert');
-const { docToText, markdownToDoc, markdownToDocString } = require('../src/gora-doc');
+const { docToText, docToHtml, markdownToDoc, markdownToDocString } = require('../src/gora-doc');
 
 const text = (t, marks) => (marks ? { type: 'text', text: t, marks } : { type: 'text', text: t });
 const para = (...content) => ({ type: 'paragraph', content });
@@ -77,6 +77,81 @@ const tests = {
   'a link whose text is its address reads as the address'() {
     const doc = { type: 'doc', content: [para(text('https://a.example/x', [{ type: 'link', attrs: { href: 'https://a.example/x' } }]))] };
     assert.strictEqual(docToText(doc), 'https://a.example/x');
+  },
+  'a mention reads as @name and an attachment by its file name'() {
+    const doc = {
+      type: 'doc',
+      content: [
+        para(text('ถาม '), { type: 'mention', attrs: { id: 'u-9', text: 'Kormpat' } }, text(' ครับ')),
+        { type: 'media', attrs: { attachmentId: 'a-1', fileName: 'screen.png' } },
+      ],
+    };
+    assert.strictEqual(docToText(doc), 'ถาม @Kormpat ครับ\n\n[ไฟล์แนบ: screen.png]');
+  },
+
+  'HTML: every node Gora uses becomes the element Gora draws'() {
+    const doc = {
+      type: 'doc',
+      content: [
+        { type: 'heading', attrs: { level: 3 }, content: [text('Night Watch: ผ่าน 7/7')] },
+        para(text('ดู '), text('auth.js', [{ type: 'strong' }, { type: 'code' }]), { type: 'hard_break' }, text('ด่วน', [{ type: 'em' }])),
+        { type: 'bullet_list', content: [item(para(text('หนึ่ง')), { type: 'ordered_list', attrs: { order: 3 }, content: [item(para(text('สาม')))] })] },
+        { type: 'blockquote', content: [para(text('อ้าง'))] },
+        { type: 'code_block', content: [text('a < b\nc')] },
+        {
+          type: 'table',
+          content: [
+            { type: 'table_row', content: [{ type: 'table_header', content: [para(text('เคส'))] }, { type: 'table_header', content: [para(text('ผล'))] }] },
+            { type: 'table_row', content: [{ type: 'table_cell', attrs: { colspan: 2 }, content: [para(text('✅ ผ่าน'))] }] },
+          ],
+        },
+        para({ type: 'mention', attrs: { id: 'u-1', text: '@สมชาย' } }, text(' ดูไฟล์')),
+        { type: 'media', attrs: { attachmentId: 'a-1', fileName: 'log.txt' } },
+        { type: 'paragraph' },
+        { type: 'horizontal_rule' },
+      ],
+    };
+    assert.strictEqual(
+      docToHtml(JSON.stringify(doc)),
+      [
+        '<h3>Night Watch: ผ่าน 7/7</h3>',
+        '<p>ดู <strong><code>auth.js</code></strong><br><em>ด่วน</em></p>',
+        '<ul><li><p>หนึ่ง</p><ol start="3"><li><p>สาม</p></li></ol></li></ul>',
+        '<blockquote><p>อ้าง</p></blockquote>',
+        '<pre><code>a &lt; b\nc</code></pre>',
+        '<div class="gd-table"><table><tr><th><p>เคส</p></th><th><p>ผล</p></th></tr><tr><td colspan="2"><p>✅ ผ่าน</p></td></tr></table></div>',
+        '<p><span class="gd-mention">@สมชาย</span> ดูไฟล์</p>',
+        '<p><span class="gd-file">ไฟล์แนบ: log.txt</span></p>',
+        '<hr>',
+      ].join('')
+    );
+  },
+  'HTML: text is escaped and a link keeps only a web or mail address'() {
+    const link = (href) => [{ type: 'link', attrs: { href } }];
+    const doc = {
+      type: 'doc',
+      content: [
+        para(text('<img src=x onerror=alert(1)> & "q"')),
+        para(text('PR', link('https://git.example/pr/1?a=1&b="2"'))),
+        para(text('bad', link('javascript:alert(1)')), text(' '), text('mail', link('mailto:a@example.com'))),
+        { type: 'heading', attrs: { level: '9" onclick="x' }, content: [text('h')] },
+        { type: 'table_cell', attrs: { colspan: '2" onclick="x', rowspan: 999 }, content: [para(text('c'))] },
+        { type: 'mention', attrs: { text: '<b>x</b>' } },
+      ],
+    };
+    const html = docToHtml(doc);
+    assert.ok(html.startsWith('<p>&lt;img src=x onerror=alert(1)&gt; &amp; &quot;q&quot;</p>'), html);
+    assert.ok(html.includes('<a href="https://git.example/pr/1?a=1&amp;b=&quot;2&quot;" target="_blank" rel="noopener noreferrer">PR</a>'), html);
+    assert.ok(html.includes('<p>bad <a href="mailto:a@example.com" target="_blank" rel="noopener noreferrer">mail</a></p>'), 'a javascript: link is text');
+    assert.ok(html.includes('<h1>h</h1>'), 'a heading level that is not a number reads as 1');
+    assert.ok(html.includes('<td><p>c</p></td>'), 'spans that are not small numbers are dropped');
+    assert.ok(html.includes('<span class="gd-mention">@&lt;b&gt;x&lt;/b&gt;</span>'));
+    assert.ok(!/onclick|onerror=[^&]|javascript:/.test(html.replace(/&lt;img[^<]*&gt;/, '')), 'no attribute comes from the document');
+  },
+  'HTML: a value that is not a doc has none'() {
+    assert.strictEqual(docToHtml('ข้อความธรรมดา'), null);
+    assert.strictEqual(docToHtml(null), null);
+    assert.strictEqual(docToHtml('{"type":"doc"}'), '');
   },
 
   'Markdown: headings and paragraphs, a line break inside a paragraph kept'() {

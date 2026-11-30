@@ -35,6 +35,7 @@ const {
   tokensEqual,
 } = require('./security');
 const { MAX_ATTACHMENT_BYTES, saveAttachment, pruneAttachments } = require('./attachments');
+const { resolveOpenTarget, vscodeFileUri } = require('./open-path');
 const { AutomatedRuns, DEFAULT_WINDOW_HOURS, MAX_WINDOW_HOURS } = require('./automated-runs');
 const { SearchIndex } = require('./search-index');
 const { GROUPS: SLASH_GROUPS, cachedSlashCommands } = require('./slash-commands');
@@ -942,48 +943,31 @@ function createMissionControlServer(options = {}) {
         return sendJson(res, detail.ok ? 200 : 403, detail);
       }
 
-      // 15. Web IDE: Open File or Workspace in VS Code (`code --goto`)
+      // 15. Open a File or Workspace in VS Code — the Files panel, and any path clicked in a
+      //     room's chat. A vscode:// link opens through the OS protocol handler, so nothing is
+      //     ever executed; src/open-path.js holds the rules for which paths may become one.
       if (req.method === 'POST' && pathname === '/api/session/open-vscode') {
         const body = await readJsonBody(req);
         const session = body.sessionId
           ? store.sessions.get(body.sessionId)
           : null;
-        if (!session || !session.cwd) {
-          return sendJson(res, 404, { ok: false, error: 'Session not found' });
+        const target = resolveOpenTarget({
+          cwd: (session && session.cwd) || '',
+          file: typeof body.file === 'string' ? body.file : '',
+        });
+        if (!target.ok) {
+          return sendJson(res, target.status, { ok: false, error: target.error });
         }
-        const baseDir = path.resolve(session.cwd);
-        let targetPath = baseDir;
-        if (body.file && typeof body.file === 'string') {
-          const candidate = path.resolve(baseDir, body.file);
-          if (
-            candidate !== baseDir &&
-            !candidate.startsWith(baseDir + path.sep)
-          ) {
-            return sendJson(res, 403, {
-              ok: false,
-              error: 'Path traversal denied',
-            });
-          }
-          targetPath = candidate;
-        }
-        // A vscode:// link opens through the OS protocol handler, so no shell is involved.
-        const stat = fs.existsSync(targetPath) ? fs.statSync(targetPath) : null;
-        const line = Math.max(1, Math.min(1e6, Math.floor(Number(body.line) || 1)));
-        const uriPath = targetPath
-          .replace(/\\/g, '/')
-          .split('/')
-          .map((seg) => (/^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
-          .join('/')
-          .replace(/^\/+/, '');
-        const uri =
-          stat && stat.isFile()
-            ? `vscode://file/${uriPath}:${line}:1`
-            : `vscode://file/${uriPath}`;
         return sendJson(res, 200, {
           ok: true,
-          targetPath,
-          uri,
-          message: `เปิด ${path.basename(targetPath)} ใน VS Code`,
+          targetPath: target.targetPath,
+          inWorkspace: target.inWorkspace,
+          uri: vscodeFileUri(target.targetPath, {
+            isFile: target.isFile,
+            line: body.line,
+            column: body.column,
+          }),
+          message: `เปิด ${path.basename(target.targetPath)} ใน VS Code`,
         });
       }
 

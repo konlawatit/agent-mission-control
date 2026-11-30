@@ -332,7 +332,8 @@ async function testHttp(tempDir) {
     });
     assert.strictEqual(res.status, 400, 'odd model strings are refused');
 
-    // VS Code: a vscode:// link inside the room, never outside it.
+    // VS Code: a vscode:// link for a file that is really there. A path outside the room opens
+    // too (chat cites screenshots and sibling repos); test/open-path.test.js holds the rules.
     res = await request(port, {
       method: 'POST',
       urlPath: '/api/session/open-vscode',
@@ -341,12 +342,28 @@ async function testHttp(tempDir) {
     assert.strictEqual(res.status, 200);
     assert.ok(res.json.uri.startsWith('vscode://file/'), res.json.uri);
     assert.ok(res.json.uri.endsWith('my%20file.ts:3:1'), res.json.uri);
+    assert.strictEqual(res.json.inWorkspace, true);
     res = await request(port, {
       method: 'POST',
       urlPath: '/api/session/open-vscode',
       body: { sessionId: 'room-x', file: '../outside.txt' },
     });
-    assert.strictEqual(res.status, 403);
+    assert.strictEqual(res.status, 404, 'a path that is not a file on this machine never opens');
+    fs.writeFileSync(path.join(tempDir, 'outside.txt'), 'hi\n');
+    res = await request(port, {
+      method: 'POST',
+      urlPath: '/api/session/open-vscode',
+      body: { sessionId: 'room-x', file: '../outside.txt', line: 2 },
+    });
+    assert.strictEqual(res.status, 200, 'a real file outside the room opens');
+    assert.strictEqual(res.json.inWorkspace, false);
+    assert.ok(res.json.uri.endsWith('outside.txt:2:1'), res.json.uri);
+    res = await request(port, {
+      method: 'POST',
+      urlPath: '/api/session/open-vscode',
+      body: { sessionId: 'room-x', file: '\\\\attacker\\share\\x.txt' },
+    });
+    assert.strictEqual(res.status, 403, 'a UNC path never opens');
 
     // Context on request: the prompt side of the last main-thread reply, against the model's window.
     const sid = '3f9a1c2e-5b6d-4e7f-8a9b-0c1d2e3f4a5b';

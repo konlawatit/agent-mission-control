@@ -75,25 +75,35 @@ flowchart TB
 
 ## 4. กลไกการติดตาม Sub-Agents (Sub-Agent Hierarchy Tracking)
 
-เมื่อ Claude Code แตกงานย่อย (Sub-agent) มันจะทำงานผ่าน Tool ที่ชื่อว่า `Task` (หรือ `Agent`):
+เมื่อ Claude Code แตกงานย่อย (Sub-agent) มันจะทำงานผ่าน Tool ที่ชื่อว่า `Agent` (เดิมชื่อ `Task`) และรันในพื้นหลัง **Hook บอกได้แค่ว่าเริ่มเมื่อไหร่ ไม่ได้บอกว่าจบเมื่อไหร่**: `PostToolUse` ของ `Agent` กลับมาภายในวินาทีเดียวพร้อมข้อความ `Async agent launched successfully` ซึ่งแปลว่า "สั่งให้เริ่มแล้ว" ไม่ใช่ "ทำเสร็จแล้ว" ส่วน `SubagentStop` ก็ไม่ได้ระบุว่าตัวไหนที่จบ
+
+สิ่งที่รู้จริงคือโฟลเดอร์ที่ Claude Code เขียนไว้ข้าง ๆ transcript ของห้องแม่ ซึ่ง [`src/subagent-watch.js`](../src/subagent-watch.js) เป็นคนอ่าน:
+
+| ไฟล์ | บอกอะไร |
+| :--- | :--- |
+| `<session>/subagents/agent-<id>.meta.json` | `description`, `agentType`, `toolUseId`, `worktreeBranch` และ `finished: true` เมื่อจบจริง |
+| `<session>/subagents/agent-<id>.jsonl` | transcript ของ Sub-agent เอง — อ่านท้ายไฟล์เพื่อรู้ว่า "ตอนนี้กำลังรัน Tool อะไร" |
 
 ```mermaid
 sequenceDiagram
     participant C as Claude Main Session
-    participant H as hooks/claude-hook.js
+    participant F as subagents/ (ไฟล์ของ Claude Code)
     participant S as Mission Control Server
     participant U as Web Dashboard
 
-    C->>H: PreToolUse (tool_name: "Task", input: { description, subagent_type, prompt })
-    H->>S: POST /api/hook
-    S->>U: SSE Update (เพิ่ม Sub-Agent สถานะ [WORKING] ใน Tree ของห้องนั้น)
-    Note over C: Sub-Agent รันงานย่อยใน Context แยก
-    C->>H: PostToolUse (tool_name: "Task") / SubagentStop
-    H->>S: POST /api/hook
-    S->>U: SSE Update (เปลี่ยนสถานะ Sub-Agent เป็น [DONE] พร้อมเวลาที่เสร็จ)
+    C->>S: PreToolUse (tool_name: "Agent", input: { description, subagent_type, prompt })
+    S->>U: SSE Update (เพิ่ม Sub-Agent สถานะ [WORKING])
+    C->>S: PostToolUse ("Async agent launched successfully") — ไม่เปลี่ยนสถานะ
+    loop ทุกครั้งที่ scan
+        C->>F: Sub-Agent เขียน transcript ของตัวเอง
+        S->>F: readSubAgents() อ่าน meta + ท้าย jsonl
+        S->>U: SSE Update ([WORKING] + Tool ที่กำลังรัน, หรือ [DONE] + เวลาที่จบ)
+    end
 ```
 
-นอกจากนี้ หากไฟล์ `transcript_path` (`.jsonl`) มีข้อมูล `tool_use` และ `tool_result` ของ Sub-agent ตัว `parseTranscriptTail()` จะดึงผลลัพธ์สรุปของ Sub-agent มาเติมให้อัตโนมัติ
+สถานะมาจากโฟลเดอร์นี้เป็นหลัก (`working` / `done` / `stale` เมื่อเงียบเกิน 15 นาทีโดยไม่เคยบอกว่าจบ) และทับค่าที่ Hook เดาไว้เสมอ ส่วน `parseTranscriptTail()` ยังดึง prompt ที่สั่ง Sub-agent และผลลัพธ์สรุปของ Sub-agent แบบ synchronous (`Task` รุ่นเก่า) มาเติมให้เหมือนเดิม
+
+เนื่องจาก Sub-agent เขียนแต่ไฟล์ของตัวเอง ไม่ได้แตะ transcript ของห้องแม่ ตัว cache ของ `parseTranscriptTail()` จึงรวม mtime ของโฟลเดอร์นี้เข้าไปด้วย ไม่อย่างนั้นหน้าจอจะค้างอยู่ที่ภาพเดิมตลอดเวลาที่ Sub-agent ทำงาน
 
 ---
 

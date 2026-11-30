@@ -5,6 +5,13 @@ const { execFileSync } = require('child_process');
 const { sanitizeQuestions } = require('./ask-prompt');
 // Branch and dirty-file count of a room live in git-meta.js, which never waits for a git process.
 const { getGitMetadata, clearGitCache } = require('./git-meta');
+// Which sub-agents are running right now, which the transcript alone cannot say.
+const {
+  readSubAgents,
+  subAgentsSignature,
+  isAsyncAgentLaunch,
+  clearSubAgentCache,
+} = require('./subagent-watch');
 
 const TRANSCRIPT_LIST_TTL_MS = 2000;
 const MAX_CACHE_ENTRIES = 200;
@@ -343,7 +350,9 @@ function parseTranscriptTail(transcriptPath, cwd = null) {
   if (transcriptPath) candidates.push(transcriptPath);
 
   const key = `${transcriptPath || ''}\u0000${cwd || ''}`;
-  const signature = fileSignature(candidates);
+  // A running sub-agent writes to its own transcript, never to its parent's, so the parent's
+  // mtime alone would hold a stale answer for as long as it keeps working.
+  const signature = `${fileSignature(candidates)}\u0000${candidates.map(subAgentsSignature).join('\u0000')}`;
   const hit = parseCache.get(key);
   if (hit && hit.signature === signature) {
     return hit.result && structuredClone(hit.result);
@@ -359,6 +368,7 @@ function clearCaches() {
   clearGitCache();
   transcriptListCache.clear();
   parseCache.clear();
+  clearSubAgentCache();
 }
 
 function findLatestTranscriptForCwd(cwd) {
@@ -941,7 +951,9 @@ function parseTranscriptTailUncached(transcriptPath, cwd = null) {
               recordUserPrompt(block.text);
             }
             if (block.type === 'tool_result' && block.tool_use_id) {
-              if (subAgentsMap.has(block.tool_use_id)) {
+              if (subAgentsMap.has(block.tool_use_id) && !isAsyncAgentLaunch(block.content)) {
+                // A background sub-agent answers "Async agent launched successfully" a second
+                // after it starts. Only a real result ends it; the rest is read from its folder.
                 const sub = subAgentsMap.get(block.tool_use_id);
                 sub.state = block.is_error ? 'failed' : 'done';
                 sub.tool = 'Completed';
@@ -1029,6 +1041,14 @@ function parseTranscriptTailUncached(transcriptPath, cwd = null) {
 
     if (currentTurn) {
       turns.push(currentTurn);
+    }
+
+    // Claude Code's own record of each sub-agent wins over what the transcript showed: it is the
+    // only source that says one is still running. The transcript keeps supplying the brief it was
+    // given, for sub-agents started further back than the tail that was read.
+    for (const live of readSubAgents(targetPath, { inferWorkflowFromTool, summarizeText })) {
+      const prior = subAgentsMap.get(live.id);
+      subAgentsMap.set(live.id, prior ? { ...prior, ...live } : live);
     }
 
     // The live preview: the last 30 lines, widened to start on a whole entry so that paging back

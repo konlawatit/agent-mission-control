@@ -14,6 +14,7 @@ const {
   findTranscriptsForCwd,
   localCommandName,
 } = require('./transcript-parser');
+const { isAsyncAgentLaunch } = require('./subagent-watch');
 const { lookupClaudeSessionByPid } = require('./claude-sessions');
 const { parseConsoleScreen } = require('./console-scanner');
 const { sanitizeQuestions, promptFromQuestions, mergeScreenPrompt, sameText } = require('./ask-prompt');
@@ -461,6 +462,10 @@ class StateStore extends EventEmitter {
         const existing = session.subAgents.find((s) => s.id === tSub.id);
         if (!existing) {
           session.subAgents.push(tSub);
+        } else if (tSub.agentId) {
+          // Claude Code's own record of the sub-agent: it alone knows whether it is still
+          // working, so it replaces what the hooks guessed, in both directions.
+          Object.assign(existing, tSub);
         } else if (tSub.state === 'done') {
           existing.state = 'done';
           existing.tool = 'Completed';
@@ -1331,12 +1336,18 @@ class StateStore extends EventEmitter {
       session.pendingAction = null;
       session.interactivePrompt = null;
       if (toolName === 'AskUserQuestion') session.pendingAsk = null;
-      if (toolName === 'Task' || toolName === 'Agent') {
+      // A background sub-agent answers "Async agent launched successfully" within a second of
+      // starting, so that answer says nothing about it being over. Only a real result ends one;
+      // the rest comes from Claude Code's own sub-agent folder (see subagent-watch.js).
+      if (
+        (toolName === 'Task' || toolName === 'Agent') &&
+        !isAsyncAgentLaunch(payload.tool_response ?? payload.toolResponse)
+      ) {
         const subId = payload.tool_use_id;
         const target =
           (subId && session.subAgents.find((s) => s.id === subId)) ||
           session.subAgents.find((s) => s.state === 'working');
-        if (target) {
+        if (target && !target.agentId) {
           target.state = 'done';
           target.tool = 'Completed';
           target.completedAt = now;
@@ -1351,7 +1362,10 @@ class StateStore extends EventEmitter {
           ? `กำลังทำงาน (${activeSubCount} Sub)`
           : 'กำลังประมวลผลต่อ';
     } else if (hookEvent === 'SubagentStop') {
-      const runningSub = session.subAgents.find((s) => s.state === 'working');
+      // The event does not say which sub-agent stopped. With several running, guessing would
+      // retire the wrong one, so only a sub-agent Claude Code does not track itself is closed
+      // here; the folder names the one that really ended.
+      const runningSub = session.subAgents.find((s) => s.state === 'working' && !s.agentId);
       if (runningSub) {
         runningSub.state = 'done';
         runningSub.tool = 'Completed';
@@ -1600,8 +1614,10 @@ class StateStore extends EventEmitter {
     session.hookPromptAt = null;
     session.promptOnScreen = false;
     session.permissionDetail = null;
+    // A background sub-agent outlives the turn that started it, so only one the dashboard
+    // inferred from hooks is retired here. Claude Code's own records say when the rest end.
     for (const sub of session.subAgents) {
-      if (sub.state === 'working') {
+      if (sub.state === 'working' && !sub.agentId) {
         sub.state = 'done';
         sub.tool = 'Completed';
       }

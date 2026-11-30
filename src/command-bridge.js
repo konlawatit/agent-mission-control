@@ -3,7 +3,7 @@ const fs = require('fs');
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const NAMED_KEYS = new Set(['enter', 'esc', 'escape', 'up', 'down', 'left', 'right', 'tab', 'space', 'ctrl-u']);
+const NAMED_KEYS = new Set(['enter', 'esc', 'escape', 'up', 'down', 'left', 'right', 'tab', 'space', 'ctrl-u', 'ctrl-x', 'ctrl-s']);
 const APPROVAL_RE = /^(y|yes|approve)$/i;
 
 /**
@@ -264,6 +264,53 @@ class CommandBridge {
         : toSubmitStep
           ? 'ส่งคำตอบแล้ว ไปหน้าตรวจคำตอบก่อนส่ง'
           : 'ส่งคำตอบแล้ว ไปข้อถัดไป',
+    };
+  }
+
+  /**
+   * Presses Claude Code's "send queued messages now" chord (Ctrl+X Ctrl+S) in the room's terminal.
+   *
+   * Claude Code queues a message typed while it works and delivers it when the turn ends; this
+   * chord delivers it at once. What happens to the running turn is Claude Code's call: work that
+   * can move to the background (shell commands, sub-agents) keeps running and the message is read
+   * in the same turn; a turn that is only writing a reply is interrupted and the message goes
+   * next. (code.claude.com/docs/en/interactive-mode, "Queue messages while Claude works";
+   * `chat:sendNow`, Claude Code 2.1.275+.) Ctrl+Enter is the same action, but terminals without
+   * extended keys deliver it as a plain Enter, so the chord is what gets sent.
+   *
+   * Only the key is pressed: the queue stays Claude Code's, so a chord that does not land leaves
+   * the message waiting exactly as before.
+   */
+  async sendQueuedNow(sessionId) {
+    const session = this.store.sessions.get(sessionId);
+    if (!session) throw new Error(`Session ${sessionId} not found`);
+    if (!session.pid || !this.consoleScanner) {
+      return {
+        ok: false,
+        delivered: false,
+        transport: 'none',
+        message: `ไม่พบ terminal ของห้อง ${session.room} จึงกดส่งคิวให้ไม่ได้`,
+      };
+    }
+    if (!(session.queuedMessages || []).length) {
+      return { ok: false, delivered: false, transport: 'none', message: 'ไม่มีข้อความรออยู่ในคิว' };
+    }
+    for (const key of ['ctrl-x', 'ctrl-s']) {
+      const res = await this.consoleScanner.sendKey(session.pid, key);
+      if (!res || !res.ok) {
+        return {
+          ok: false,
+          delivered: false,
+          transport: 'win32-console-key',
+          message: 'กดปุ่มส่งคิวเข้า terminal ไม่สำเร็จ ข้อความยังรออยู่ในคิวเหมือนเดิม',
+        };
+      }
+    }
+    return {
+      ok: true,
+      delivered: true,
+      transport: 'win32-console-key',
+      message: 'สั่ง Claude ให้ส่งข้อความในคิวทันทีแล้ว (Ctrl+X Ctrl+S)',
     };
   }
 

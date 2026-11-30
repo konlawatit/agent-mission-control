@@ -473,7 +473,7 @@ function attachmentName(p) {
  * One turn the person typed, as a single bubble: every line of it (line breaks and pasted code
  * kept), and the "ไฟล์แนบ (N):" list the composer appends shown as file chips inside the bubble.
  */
-function userTurnHtml(lines, queued, ctx) {
+function userTurnHtml(lines, queued, ctx, sendNowHtml = '') {
   let body = lines;
   let files = [];
   const head = lines.findIndex((l) => /^ไฟล์แนบ \(\d+\):$/.test(l.trim()));
@@ -516,10 +516,29 @@ function userTurnHtml(lines, queued, ctx) {
         .join('')}</div>`
     );
   }
-  const note = queued ? '<span class="md-queued-note">อยู่ในคิว จะส่งเมื่อ Claude ทำรอบนี้เสร็จ</span>' : '';
+  const note = queued
+    ? `<div class="md-queued-foot"><span class="md-queued-note">อยู่ในคิว จะส่งเมื่อ Claude ทำรอบนี้เสร็จ</span>${sendNowHtml}</div>`
+    : '';
   return `<div class="md-user-turn${queued ? ' is-queued' : ''}">${parts.join('')}${note}</div>`;
 }
 
+/**
+ * The button on the last waiting message: Claude Code's own "send queued messages now"
+ * (Ctrl+X Ctrl+S), which delivers everything in the queue, not one message, so the label counts
+ * them. It needs a terminal the dashboard can press keys in.
+ */
+function sendNowButtonHtml(s, count) {
+  const label = queuedSendLabel(s, count);
+  if (!label) return '';
+  const title =
+    'สั่ง Claude Code ให้รับข้อความในคิวทันที (Ctrl+X Ctrl+S) · ถ้ารอบนี้กำลังรันคำสั่งหรือ sub-agent อยู่ งานนั้นจะย้ายไปทำเบื้องหลังต่อ ถ้ากำลังพิมพ์คำตอบอยู่ รอบนี้จะถูกตัดจบ';
+  return `<button class="btn btn-sm md-queued-send" ${act('sendQueuedNow', s.id)} title="${escapeHtml(title)}">${icon('send', 13)}${escapeHtml(label)}</button>`;
+}
+
+/**
+ * `ctx` is where the text came from: `sessionId` makes a file path in it clickable, and `room`
+ * (the room itself) puts the "send it now" button on a message still waiting in the queue.
+ */
 function renderMarkdown(raw, ctx = null) {
   if (!raw) return '';
   const lines = String(raw).replace(/\r\n/g, '\n').split('\n');
@@ -536,8 +555,18 @@ function renderMarkdown(raw, ctx = null) {
   };
   // A user turn runs until the next entry: all of its lines belong in the bubble.
   let user = null;
+  // Where the last waiting message landed, so the "send it now" button goes on that one: the
+  // key sends the whole queue, so one button on the newest message says it once.
+  let lastQueued = null;
+  let queuedCount = 0;
   const flushUser = () => {
-    if (user) top.push(userTurnHtml(user.lines, user.queued, ctx));
+    if (user) {
+      if (user.queued) {
+        queuedCount += 1;
+        lastQueued = { index: top.length, lines: user.lines };
+      }
+      top.push(userTurnHtml(user.lines, user.queued, ctx));
+    }
     user = null;
   };
   let fence = false;
@@ -659,6 +688,10 @@ function renderMarkdown(raw, ctx = null) {
     push(`<div class="md-code-block"><pre><code>${escapeHtml(code.join('\n'))}</code></pre></div>`);
   }
   closeGroup();
+  if (ctx && ctx.room && lastQueued) {
+    const button = sendNowButtonHtml(ctx.room, queuedCount);
+    if (button) top[lastQueued.index] = userTurnHtml(lastQueued.lines, true, ctx, button);
+  }
   return top.join('');
 }
 
@@ -1085,7 +1118,7 @@ function rcardHtml(s, current = false, group = '', action = 'selectRoom') {
       ${roomSummaryHtml(s)}
       <span class="rc-foot">
         <span class="branch">${icon('branch', 12)}${escapeHtml(s.branch || '-')}</span>
-        ${(s.subAgents || []).length ? `<span title="Sub-agents">${icon('agents', 12)}${(s.subAgents || []).length}</span>` : ''}
+        ${subAgentChipHtml(s)}
         ${questChipHtml(s)}
         ${cardChipHtml(s)}
       </span>
@@ -1240,6 +1273,15 @@ function stepperHtml(s) {
   }).join('')}</div>`;
 }
 
+/** A room's sub-agent count in the list: how many are running, or how many it has run. */
+function subAgentChipHtml(s) {
+  const all = (s.subAgents || []).length;
+  if (!all) return '';
+  const running = (s.subAgents || []).filter((a) => a && a.state === 'working').length;
+  const title = running ? `Sub-agent กำลังทำงาน ${running} ตัว` : `Sub-agent ${all} ตัวในห้องนี้`;
+  return `<span class="${running ? 'is-running' : ''}" title="${escapeHtml(title)}">${icon('agents', 12)}${running || all}</span>`;
+}
+
 function noticesHtml(s) {
   const parts = [];
   if (s.lifecycle === 'history') {
@@ -1261,10 +1303,80 @@ function noticesHtml(s) {
       </div>`);
   }
   if (s.lifecycle !== 'history') {
+    const agents = liveAgentsHtml(s);
+    if (agents) parts.push(agents);
     const ask = askHtml(s);
     if (ask) parts.push(ask);
   }
   return parts.join('');
+}
+
+/* ---------- Sub-agents and the queue: rules (pure; test/send-now.test.js runs this block in node) ---------- */
+
+// A sub-agent that has just finished stays on screen this long, so the room says when it ended
+// instead of the row simply vanishing.
+const AGENT_DONE_LINGER_MS = 3 * 60 * 1000;
+const LIVE_AGENT_ROWS = 4;
+
+/** Sub-agents of the room, newest first: the running ones, then any that just finished. */
+function liveAgents(s, now = Date.now()) {
+  return (s.subAgents || [])
+    .filter((a) => a && typeof a === 'object')
+    .filter(
+      (a) =>
+        a.state === 'working' ||
+        (a.completedAt && now - Date.parse(a.completedAt) < AGENT_DONE_LINGER_MS)
+    )
+    .sort((a, b) => {
+      if ((a.state === 'working') !== (b.state === 'working')) return a.state === 'working' ? -1 : 1;
+      return Date.parse(b.startedAt || 0) - Date.parse(a.startedAt || 0);
+    });
+}
+
+/**
+ * The words on the button that makes Claude Code take the queue now, or null where there is no
+ * button: nothing waiting, a closed room, or a room with no terminal to press keys in. The key
+ * sends the whole queue at once, so the label counts what will go.
+ */
+function queuedSendLabel(s, count) {
+  if (!s || !s.pid || s.lifecycle === 'history' || !(count >= 1)) return null;
+  return count > 1 ? `ส่งทั้ง ${count} ข้อความเลย` : 'ส่งเลย';
+}
+
+/* ---------- Sub-agents and the queue ---------- */
+
+/**
+ * Sub-agents running in the room, above the chat. Claude Code runs them in the background, so
+ * nothing about them reaches the room's own output; without this the room looks idle while
+ * several agents work. The Agents panel holds the full list, this holds what is happening now.
+ */
+function liveAgentsHtml(s) {
+  const subs = liveAgents(s);
+  if (!subs.length) return '';
+  const running = subs.filter((a) => a.state === 'working').length;
+  const shown = subs.slice(0, LIVE_AGENT_ROWS);
+  const rest = subs.length - shown.length;
+  const head = running
+    ? `Sub-agent กำลังทำงาน ${running} ตัว`
+    : 'Sub-agent เพิ่งทำงานเสร็จ';
+  const row = (a) => {
+    const done = a.state !== 'working';
+    const since = done ? a.completedAt : a.startedAt;
+    return `<div class="live-agent${done ? ' is-done' : ''}">
+      <span class="avatar ${done ? 's-done' : 's-work'}">${icon(done ? 'checkCircle' : 'spinner', 15)}</span>
+      <span class="live-agent-name" title="${escapeHtml(a.name || '')}">${escapeHtml(String(a.name || '').replace(/^Sub-Agent:\s*/, ''))}</span>
+      <span class="live-agent-tool mono" title="${escapeHtml(a.tool || '')}">${escapeHtml(a.tool || '')}</span>
+      <time title="${escapeHtml(done ? `เสร็จ ${clock(a.completedAt)}` : `เริ่ม ${clock(a.startedAt)}`)}">${done ? `เสร็จ ${escapeHtml(relTime(since))}` : escapeHtml(relTime(since))}</time>
+    </div>`;
+  };
+  return `<div class="notice is-agents live-agents">
+    ${icon('agents', 18)}
+    <div class="notice-text">
+      <span class="live-agents-head">${escapeHtml(head)}</span>
+      <div class="live-agent-rows">${shown.map(row).join('')}</div>
+      ${rest > 0 ? `<span class="notice-sub">และอีก ${rest} ตัว — เปิดแผง Agents เพื่อดูทั้งหมด</span>` : ''}
+    </div>
+  </div>`;
 }
 
 /** Tabs for a prompt with several questions: which is on screen, which are answered, then submit. */
@@ -1618,7 +1730,9 @@ function syncOutput(s, force = false) {
   body.style.fontSize = `${ui.fontSize}px`;
   const text = outputText(s);
   const control = olderControlHtml(s);
-  const mode = ui.mdMode ? 'md' : 'raw';
+  // The "send it now" button on a waiting message depends on the room having a terminal, which
+  // the text itself does not show, so it joins the key that decides whether to redraw.
+  const mode = `${ui.mdMode ? 'md' : 'raw'}|${s.pid ? 'pid' : 'nopid'}|${s.lifecycle}`;
   if (!force && body.__text === text && body.__mode === mode && body.__control === control) return;
   body.__text = text;
   body.__mode = mode;
@@ -1627,7 +1741,7 @@ function syncOutput(s, force = false) {
   if (!text) {
     body.innerHTML = `<div class="output-empty">ยังไม่มีข้อความจากห้องนี้</div>`;
   } else if (ui.mdMode) {
-    body.innerHTML = control + renderMarkdown(text, { sessionId: s.id });
+    body.innerHTML = control + renderMarkdown(text, { sessionId: s.id, room: s });
   } else {
     body.innerHTML = `${control}<div class="output-raw"></div>`;
     body.querySelector('.output-raw').textContent = text;
@@ -2070,7 +2184,9 @@ function saveDraft() {
 function renderStrip() {
   const s = selected();
   const fileCount = s ? Math.max(Number(s.dirtyFiles || 0), (s.modifiedFiles || []).length, files.sessionId === s.id ? files.list.length : 0) : 0;
-  const agents = s ? (s.subAgents || []).length : 0;
+  // The count that matters is how many are running; the panel lists the rest.
+  const running = s ? (s.subAgents || []).filter((a) => a && a.state === 'working').length : 0;
+  const agents = running || (s ? (s.subAgents || []).length : 0);
   const turns = s ? (s.taskHistory || []).length : 0;
   const btn = (key, ic, label, badge) => `
     <button class="strip-btn" ${act('togglePanel', key)} aria-pressed="${ui.panel === key}" title="${escapeHtml(label)}" ${s || key === 'usage' ? '' : 'disabled'}>
@@ -2160,12 +2276,28 @@ function filesPanelHtml(s) {
 function agentsPanelHtml(s) {
   const subs = s.subAgents || [];
   if (!subs.length) return `<div class="panel-empty">ยังไม่มี sub-agent ในรอบนี้</div>`;
+  const look = {
+    working: { st: 's-work', g: 'spinner' },
+    waiting: { st: 's-attn', g: 'alert' },
+    stale: { st: 's-hold', g: 'alert' },
+  };
   return subs
     .map((a) => {
-      const st = a.state === 'working' ? 's-work' : a.state === 'waiting' ? 's-attn' : 's-done';
-      const g = a.state === 'working' ? 'spinner' : a.state === 'waiting' ? 'alert' : 'checkCircle';
+      const { st, g } = look[a.state] || { st: 's-done', g: 'checkCircle' };
+      // When it started, and for one that has ended, when it did.
+      const when =
+        a.state === 'working'
+          ? a.startedAt
+            ? `เริ่ม ${clock(a.startedAt)} · ${relTime(a.startedAt)}`
+            : ''
+          : a.completedAt
+          ? `เสร็จ ${clock(a.completedAt)}`
+          : a.state === 'stale'
+          ? `เงียบไปตั้งแต่ ${clock(a.lastActivityAt)}`
+          : '';
+      const sub = [when, a.branch].filter(Boolean).join(' · ');
       return `<div class="agent-row"><span class="avatar ${st}">${icon(g, 16)}</span>
-        <div style="min-width:0"><b>${escapeHtml(a.name)}</b><span>${escapeHtml(a.role || '')}</span></div>
+        <div style="min-width:0"><b>${escapeHtml(a.name)}</b><span>${escapeHtml(sub || a.role || '')}</span></div>
         <span class="chip mono">${escapeHtml(a.tool || '')}</span></div>`;
     })
     .join('');
@@ -2955,6 +3087,15 @@ const Actions = {
   async clearTerminalInput(id) {
     const r = await postJson('/api/session/clear-input', { sessionId: id });
     toast(cleanMsg(r.data.message || r.data.error) || (r.ok ? 'ล้างแล้ว' : 'ล้างไม่สำเร็จ'), r.ok ? 'ok' : 'warn');
+  },
+  /** Claude Code's own "send queued messages now" chord, pressed in the room's terminal. */
+  async sendQueuedNow(id) {
+    const r = await postJson('/api/session/send-queued-now', { sessionId: id });
+    const ok = r.ok && r.data.ok;
+    toast(
+      cleanMsg(r.data.message || r.data.error) || (ok ? 'สั่งส่งคิวแล้ว' : 'สั่งส่งคิวไม่สำเร็จ'),
+      ok ? 'ok' : 'warn'
+    );
   },
   /** Bring the unsent text into the dashboard composer to edit, and empty the terminal's box. */
   async editTerminalInput(id) {

@@ -450,6 +450,8 @@
     .quest-chip.is-done, .card-chip.is-done { color: var(--done-ink); }
     .quest-chip.is-attn, .card-chip.is-attn { color: var(--attn-ink); }
     .quest-chip.is-off, .card-chip.is-off { color: var(--text-3); font-weight: 500; }
+    /* Sub-agents working right now, so a busy room reads as busy in the list too. */
+    .rc-foot .is-running { color: var(--primary-ink); font-weight: 650; }
     .rc-foot .quest-chip, .rc-foot .card-chip { overflow: hidden; }
     .rc-foot .quest-chip .clip, .rc-foot .card-chip .clip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     a.chip.quest-chip { text-decoration: none; }
@@ -496,6 +498,21 @@
     .notice.is-attn { background: var(--attn-soft); box-shadow: inset 0 0 0 1px var(--attn-line); }
     .notice.is-attn > svg { color: var(--attn-ink); flex-shrink: 0; }
     .list-notice { margin: 0 0 12px; padding: 12px 14px; align-items: flex-start; }
+    /* Sub-agents the room runs: Claude Code runs them in the background, so nothing about them
+       reaches the room's own output. */
+    .notice.is-agents { align-items: flex-start; padding: 12px 14px; }
+    .notice.is-agents > svg { color: var(--primary); margin-top: 2px; flex-shrink: 0; }
+    .live-agents-head { font-weight: 650; }
+    .live-agent-rows { display: flex; flex-direction: column; gap: 6px; margin: 6px 0 2px; }
+    .live-agent {
+      display: grid; grid-template-columns: 24px minmax(0, 1fr) auto; gap: 2px 8px; align-items: center;
+      padding: 6px 9px; border-radius: 10px; background: var(--card-sel);
+    }
+    .live-agent.is-done { opacity: 0.7; }
+    .live-agent .avatar { grid-area: 1 / 1 / 3 / 2; width: 24px; height: 24px; }
+    .live-agent-name { grid-area: 1 / 2 / 2 / 3; font-size: 12.5px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .live-agent time { grid-area: 1 / 3 / 2 / 4; font-size: 11.5px; color: var(--text-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .live-agent-tool { grid-area: 2 / 2 / 3 / 4; font-size: 11.5px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     /* Text left unsent in the terminal's own input box. */
     .term-input { align-items: flex-start; padding: 12px 14px; }
     .term-input > svg { margin-top: 2px; }
@@ -517,6 +534,8 @@
       display: flex; flex-direction: column; gap: 2px;
     }
     .md-queued-note { font-size: 11.5px; font-weight: 500; color: var(--text-3); }
+    .md-queued-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; margin-top: 2px; }
+    .md-queued-send { flex-shrink: 0; }
     .list-notice .btn { align-self: center; }
 
     .ask {

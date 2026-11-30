@@ -463,6 +463,9 @@ function Invoke-BridgeAction {
             "right"  { $ok = [WinConsoleBridge]::SendVirtualKey([uint32]$TargetPid, 0x27, [char]0) }
             # Claude Code: delete from the cursor to the start of the line (repeat for more lines).
             "ctrl-u" { $ok = [WinConsoleBridge]::SendCtrlKey([uint32]$TargetPid, 0x55, [char]0x15) }
+            # Claude Code: "Ctrl+X Ctrl+S" sends what is waiting in its queue right away.
+            "ctrl-x" { $ok = [WinConsoleBridge]::SendCtrlKey([uint32]$TargetPid, 0x58, [char]0x18) }
+            "ctrl-s" { $ok = [WinConsoleBridge]::SendCtrlKey([uint32]$TargetPid, 0x53, [char]0x13) }
             "tab"    { $ok = [WinConsoleBridge]::SendVirtualKey([uint32]$TargetPid, 0x09, "`t") }
             "space"  { $ok = [WinConsoleBridge]::SendVirtualKey([uint32]$TargetPid, 0x20, " ") }
             default  {

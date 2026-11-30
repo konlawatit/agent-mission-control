@@ -744,6 +744,17 @@ function createMissionControlServer(options = {}) {
         return sendJson(res, 200, result);
       }
 
+      // 5b. Tell Claude Code to deliver the room's queued messages now (Ctrl+X Ctrl+S)
+      if (req.method === 'POST' && pathname === '/api/session/send-queued-now') {
+        const body = await readJsonBody(req);
+        if (!body.sessionId) {
+          return sendJson(res, 400, { ok: false, error: 'Missing sessionId' });
+        }
+        const result = await bridge.sendQueuedNow(body.sessionId);
+        if (scanner) await scanner.scanOnce(); // the queue empties on screen; show it at once
+        return sendJson(res, 200, result);
+      }
+
       // 6. Trigger Immediate Console Scan
       if (req.method === 'POST' && pathname === '/api/console/scan') {
         if (scanner) {
